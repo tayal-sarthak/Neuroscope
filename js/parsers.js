@@ -74,6 +74,75 @@ const EEGParsers = {
         return str.trim();
     },
 
+    // Analysis thresholds and labels assume µV, so convert voltage channels to µV.
+    // Non-voltage units (%, bpm, degC, ...) and blank units are left unchanged.
+    unitScaleToMicrovolts(physicalDim) {
+        const unit = String(physicalDim || '').trim().replace(/[µμ]/g, 'u').toLowerCase();
+        if (unit === 'uv') return 1;
+        if (unit === 'mv') return 1e3;
+        if (unit === 'v') return 1e6;
+        if (unit === 'nv') return 1e-3;
+        return 1;
+    },
+
+    // Unit of a channel after parsing: voltage channels are stored in µV; other units are kept.
+    storedUnit(physicalDim) {
+        const raw = String(physicalDim || '').trim();
+        const unit = raw.replace(/[µμ]/g, 'u').toLowerCase();
+        if (['uv', 'mv', 'v', 'nv'].includes(unit)) return 'uV';
+        return raw || 'n/a';
+    },
+
+    // 256 -> '256', 333.3333333 -> '333.333'
+    formatRate(rate) {
+        const value = Number(rate);
+        if (!Number.isFinite(value)) return String(rate);
+        return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(3)));
+    },
+
+    // samplesPerRecord / recordDuration, e.g. 256 / 1 or 1 / 0.004. Keep genuinely fractional
+    // rates (some systems record 512.5 or 1000/3 Hz) and snap only floating-point noise.
+    headerSampleRate(samplesPerRecord, recordDuration) {
+        const rate = samplesPerRecord / recordDuration;
+        if (!Number.isFinite(rate) || rate <= 0) return 0;
+        const nearest = Math.round(rate);
+        return Math.abs(rate - nearest) < 1e-6 * rate ? nearest : rate;
+    },
+
+    // Every analysis assumes one shared sample rate, so keep the channels recorded at the
+    // most common rate (ties go to the higher rate) and report the rest instead of mixing them.
+    selectUniformRateSignals(signals, candidateIndices, recordDuration) {
+        const counts = new Map();
+        for (const idx of candidateIndices) {
+            const spr = signals[idx].samplesPerRecord;
+            if (spr > 0) counts.set(spr, (counts.get(spr) || 0) + 1);
+        }
+        let chosen = 0;
+        let chosenCount = 0;
+        for (const [spr, count] of counts) {
+            if (count > chosenCount || (count === chosenCount && spr > chosen)) {
+                chosen = spr;
+                chosenCount = count;
+            }
+        }
+        const kept = candidateIndices.filter(idx => signals[idx].samplesPerRecord === chosen);
+        const skipped = candidateIndices
+            .filter(idx => signals[idx].samplesPerRecord !== chosen)
+            .map(idx => ({
+                label: signals[idx].label,
+                sampleRate: recordDuration > 0 ? signals[idx].samplesPerRecord / recordDuration : 0
+            }));
+        return { kept, skipped };
+    },
+
+    // Header record count may be -1 (unknown) or larger than the file actually holds.
+    countDataRecords(header, signals, bytesPerSample, byteLength) {
+        const recordBytes = signals.reduce((sum, s) => sum + Math.max(0, s.samplesPerRecord || 0), 0) * bytesPerSample;
+        if (recordBytes <= 0) return 0;
+        const available = Math.floor(Math.max(0, byteLength - header.headerBytes) / recordBytes);
+        return header.numRecords > 0 ? Math.min(header.numRecords, available) : available;
+    },
+
     // parse edf+
     parseEDF(buffer, filename) {
         const header = {};
@@ -141,13 +210,15 @@ const EEGParsers = {
         offset += ns * 32;
         for (let i = 0; i < ns; i++) {
             const s = signals[i];
-            s.gain = (s.physicalMax - s.physicalMin) / (s.digitalMax - s.digitalMin);
-            s.offset = s.physicalMin - s.gain * s.digitalMin;
+            const scale = this.unitScaleToMicrovolts(s.physicalDim);
+            s.gain = scale * (s.physicalMax - s.physicalMin) / (s.digitalMax - s.digitalMin);
+            s.offset = scale * s.physicalMin - s.gain * s.digitalMin;
         }
 
         const dataView = new DataView(buffer);
         const dataOffset = header.headerBytes;
-        const numRecords = header.numRecords > 0 ? header.numRecords : 1;
+        const numRecords = this.countDataRecords(header, signals, 2, buffer.byteLength);
+        if (numRecords < 1) throw new Error('The EDF file contains no complete data records.');
         const channelData = [];
         const channelLabels = [];
         let sampleRate = 0;
@@ -159,7 +230,8 @@ const EEGParsers = {
             }
         }
 
-        const signalIndices = eegSignals.length > 0 ? eegSignals : Array.from({ length: ns }, (_, i) => i);
+        const candidates = eegSignals.length > 0 ? eegSignals : Array.from({ length: ns }, (_, i) => i);
+        const { kept: signalIndices, skipped: skippedChannels } = this.selectUniformRateSignals(signals, candidates, header.recordDuration);
 
         for (const idx of signalIndices) {
             const totalSamples = signals[idx].samplesPerRecord * numRecords;
@@ -168,7 +240,7 @@ const EEGParsers = {
         }
 
         if (signalIndices.length > 0) {
-            sampleRate = signals[signalIndices[0]].samplesPerRecord / header.recordDuration;
+            sampleRate = this.headerSampleRate(signals[signalIndices[0]].samplesPerRecord, header.recordDuration);
         }
 
         let bytePos = dataOffset;
@@ -195,7 +267,7 @@ const EEGParsers = {
         return {
             filename,
             format: 'EDF',
-            sampleRate: Math.round(sampleRate),
+            sampleRate,
             channelLabels,
             channelData,
             duration: numRecords * header.recordDuration,
@@ -205,7 +277,10 @@ const EEGParsers = {
                 recording: header.recordingId,
                 date: header.startDate,
                 time: header.startTime,
-                prefiltering: Array.from(new Set(signalIndices.map(idx => signals[idx].prefiltering).filter(Boolean)))
+                prefiltering: Array.from(new Set(signalIndices.map(idx => signals[idx].prefiltering).filter(Boolean))),
+                channelUnits: signalIndices.map(idx => this.storedUnit(signals[idx].physicalDim)),
+                channelTransducers: signalIndices.map(idx => signals[idx].transducer || ''),
+                skippedChannels
             }
         };
     },
@@ -263,19 +338,22 @@ const EEGParsers = {
         offset += ns * 32;
         for (let i = 0; i < ns; i++) {
             const s = signals[i];
-            s.gain = (s.physicalMax - s.physicalMin) / (s.digitalMax - s.digitalMin);
-            s.offset = s.physicalMin - s.gain * s.digitalMin;
+            const scale = this.unitScaleToMicrovolts(s.physicalDim);
+            s.gain = scale * (s.physicalMax - s.physicalMin) / (s.digitalMax - s.digitalMin);
+            s.offset = scale * s.physicalMin - s.gain * s.digitalMin;
         }
 
-        const signalIndices = [];
+        const candidates = [];
         for (let i = 0; i < ns; i++) {
             const label = signals[i].label.toUpperCase();
-            if (label.indexOf('STATUS') === -1 && label.indexOf('TRIGGER') === -1) {
-                signalIndices.push(i);
+            if (label.indexOf('STATUS') === -1 && label.indexOf('TRIGGER') === -1 && label.indexOf('ANNOTATION') === -1) {
+                candidates.push(i);
             }
         }
+        const { kept: signalIndices, skipped: skippedChannels } = this.selectUniformRateSignals(signals, candidates, header.recordDuration);
 
-        const numRecords = Math.max(header.numRecords, 1);
+        const numRecords = this.countDataRecords(header, signals, 3, buffer.byteLength);
+        if (numRecords < 1) throw new Error('The BDF file contains no complete data records.');
         const channelData = [];
         const channelLabels = [];
 
@@ -286,7 +364,7 @@ const EEGParsers = {
         }
 
         const sampleRate = signalIndices.length > 0
-            ? signals[signalIndices[0]].samplesPerRecord / header.recordDuration
+            ? this.headerSampleRate(signals[signalIndices[0]].samplesPerRecord, header.recordDuration)
             : 256;
 
         const bytes = new Uint8Array(buffer);
@@ -314,7 +392,7 @@ const EEGParsers = {
         return {
             filename,
             format: 'BDF',
-            sampleRate: Math.round(sampleRate),
+            sampleRate,
             channelLabels,
             channelData,
             duration: numRecords * header.recordDuration,
@@ -323,7 +401,9 @@ const EEGParsers = {
                 patient: header.patientId,
                 recording: header.recordingId,
                 date: header.startDate,
-                time: header.startTime
+                time: header.startTime,
+                channelUnits: signalIndices.map(idx => this.storedUnit(signals[idx].physicalDim)),
+                skippedChannels
             }
         };
     },
@@ -331,6 +411,28 @@ const EEGParsers = {
     // parse gdf
     parseGDF(buffer, filename) {
         throw new Error('GDF import is not implemented. Convert the recording to a supported format; NeuroScope will not substitute generated data.');
+    },
+
+    // Used only when a file does not state its sampling rate; the app flags it and lets the user correct it.
+    ASSUMED_SAMPLE_RATE: 256,
+
+    // Sampling rate from a time column. Uses the mean step over the whole column (not just the
+    // first two rows, which may be rounded or jittered) and honours ms/µs units in the header.
+    // Returns null when the column cannot give a plausible rate.
+    sampleRateFromTimes(timeValues, header = '') {
+        const times = timeValues.filter(Number.isFinite);
+        if (times.length < 3) return null;
+        const step = (times[times.length - 1] - times[0]) / (times.length - 1);
+        if (!(step > 0)) return null;
+        const name = String(header).toLowerCase();
+        let seconds = step;
+        if (/(^|[^a-z])(ms|msec|millisec)/.test(name)) seconds = step / 1e3;
+        else if (/(^|[^a-z])(us|µs|usec|microsec)/.test(name)) seconds = step / 1e6;
+        else if (1 / step < 10 && 1e3 / step >= 10 && 1e3 / step <= 1e5) seconds = step / 1e3; // unlabelled milliseconds
+        const rate = 1 / seconds;
+        if (!Number.isFinite(rate) || rate < 1 || rate > 1e6) return null;
+        // keep fractional rates such as 512.5 Hz; snap only float noise from printed timestamps
+        return Math.abs(rate - Math.round(rate)) < 1e-3 * rate ? Math.round(rate) : rate;
     },
 
     // parse csv tsv
@@ -365,9 +467,14 @@ const EEGParsers = {
         if (hasHeader) {
             startRow = 1;
             for (let i = 0; i < headerFields.length; i++) {
-                const h = headerFields[i].toLowerCase();
-                if (h === 'time' || h === 'timestamp' || h === 't' || h === 'seconds' || h === 'index' || h === 'sample') {
+                const h = headerFields[i].toLowerCase().trim();
+                // a sample counter steps by 1, so it is skipped as a channel but never read as seconds
+                const isCounter = /^(index|idx|sample|samples|sample[ _-]?(index|number|no)|n)$/.test(h);
+                const isTime = /^(time|timestamp|timestamps|t|seconds|secs?|time[ _-]?\(?(s|sec|seconds|ms|msec|us|µs)\)?|time[ _-]?(s|sec|ms|us))$/.test(h);
+                if (isTime && timeColumn < 0) {
                     timeColumn = i;
+                } else if (isCounter) {
+                    continue;
                 } else {
                     dataColumns.push(i);
                     channelLabels.push(headerFields[i] || `Ch${dataColumns.length}`);
@@ -384,7 +491,6 @@ const EEGParsers = {
 
         const numSamples = lines.length - startRow;
         const channelData = dataColumns.map(() => new Float64Array(numSamples));
-        let sampleRate = 256; // default
 
         const timeValues = [];
 
@@ -402,14 +508,8 @@ const EEGParsers = {
             }
         }
 
-        if (timeValues.length > 2) {
-            const dt = timeValues[1] - timeValues[0];
-            if (dt > 0) {
-                sampleRate = Math.round(1 / dt);
-                if (sampleRate < 1) sampleRate = 256;
-            }
-        }
-
+        const derivedRate = timeColumn >= 0 ? this.sampleRateFromTimes(timeValues, headerFields[timeColumn]) : null;
+        const sampleRate = derivedRate || this.ASSUMED_SAMPLE_RATE;
         const duration = numSamples / sampleRate;
 
         return {
@@ -424,7 +524,8 @@ const EEGParsers = {
                 patient: '',
                 recording: '',
                 date: '',
-                time: ''
+                time: '',
+                sampleRateAssumed: !derivedRate
             }
         };
     },
@@ -473,12 +574,12 @@ const EEGParsers = {
         return {
             filename,
             format: 'TXT',
-            sampleRate: 256,
+            sampleRate: this.ASSUMED_SAMPLE_RATE,
             channelLabels,
             channelData,
-            duration: numericLines.length / 256,
+            duration: numericLines.length / this.ASSUMED_SAMPLE_RATE,
             numSamples: numericLines.length,
-            metadata: { patient: '', recording: '', date: '', time: '' }
+            metadata: { patient: '', recording: '', date: '', time: '', sampleRateAssumed: true }
         };
     },
 
@@ -487,7 +588,11 @@ const EEGParsers = {
         const data = JSON.parse(text);
         let channelLabels = [];
         let channelData = [];
-        let sampleRate = data.sampleRate || data.sample_rate || data.fs || data.samplingRate || 256;
+        // common names: NeuroScope, MNE (sfreq), EEGLAB (srate), BIDS (SamplingFrequency), MATLAB (Fs)
+        const rateKeys = ['sampleRate', 'sample_rate', 'samplingRate', 'sampling_rate', 'samplingFrequency',
+            'sampling_frequency', 'SamplingFrequency', 'sfreq', 'srate', 'fs', 'Fs'];
+        const statedRate = rateKeys.map(key => Number(data?.[key])).find(value => Number.isFinite(value) && value > 0);
+        const sampleRate = statedRate || this.ASSUMED_SAMPLE_RATE;
 
         if (data.channels && Array.isArray(data.channels)) {
             for (const ch of data.channels) {
@@ -531,6 +636,10 @@ const EEGParsers = {
         }
 
         const numSamples = channelData[0].length;
+        const uneven = channelData.findIndex(channel => channel.length !== numSamples);
+        if (uneven >= 0) {
+            throw new Error(`Channel ${channelLabels[uneven]} has ${channelData[uneven].length} samples but ${channelLabels[0]} has ${numSamples}. All channels must share one sampling rate and length.`);
+        }
         const duration = numSamples / sampleRate;
 
         return {
@@ -545,7 +654,8 @@ const EEGParsers = {
                 patient: data.patient || data.subject || '',
                 recording: data.recording || data.session || '',
                 date: data.date || '',
-                time: data.time || ''
+                time: data.time || '',
+                sampleRateAssumed: !statedRate
             }
         };
     },

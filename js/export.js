@@ -37,6 +37,14 @@ const EEGExport = {
         return chunks;
     },
 
+    // first and one-past-last sample for a time range; the small tolerance stops float noise
+    // (0.7 * 1000 = 700.0000000000001) from adding or dropping a sample at either end
+    _sampleBounds(startTime, endTime, sampleRate, numSamples) {
+        const startSample = Math.max(0, Math.floor(startTime * sampleRate + 1e-6));
+        const endSample = Math.min(numSamples, Math.ceil(endTime * sampleRate - 1e-6));
+        return { startSample, endSample };
+    },
+
     _resolveSignalScope(eegData, options = {}) {
         const allIndices = Array.from({ length: eegData.channelLabels.length }, (_, index) => index);
         const requestedIndices = Array.isArray(options.channelIndices) && options.channelIndices.length
@@ -47,8 +55,7 @@ const EEGExport = {
         const startTime = Math.max(0, Number(options.startTime) || 0);
         const requestedEnd = Number(options.endTime);
         const endTime = Number.isFinite(requestedEnd) ? Math.min(eegData.duration, requestedEnd) : eegData.duration;
-        const startSample = Math.max(0, Math.floor(startTime * eegData.sampleRate));
-        const endSample = Math.min(eegData.numSamples, Math.ceil(endTime * eegData.sampleRate));
+        const { startSample, endSample } = this._sampleBounds(startTime, endTime, eegData.sampleRate, eegData.numSamples);
         const decimals = Math.min(8, Math.max(0, parseInt(options.decimals, 10) || 4));
         return {
             channelIndices,
@@ -110,6 +117,41 @@ const EEGExport = {
         return this.exportCSV(eegData, { ...options, data: filteredData, sourceLabel: 'filtered' });
     },
 
+    // Analysis results with the channel each value belongs to and the data it came from.
+    // Statistics cover every channel in order; band power covers the channels selected when
+    // it was computed, over the stored scope.
+    _labelledResults(eegData, analysisResults = {}) {
+        const labels = eegData.channelLabels;
+        const results = {};
+        if (Array.isArray(analysisResults.statistics)) {
+            results.statistics = {
+                units: { mean: 'uV', std: 'uV', variance: 'uV^2', rms: 'uV', min: 'uV', max: 'uV', peakToPeak: 'uV', kurtosis: 'excess (normal = 0)' },
+                channels: analysisResults.statistics.map((stats, index) => ({ channel: labels[index], ...stats }))
+            };
+        }
+        if (Array.isArray(analysisResults.bandPowers)) {
+            const channels = analysisResults.bandPowerChannels || [];
+            results.bandPowers = {
+                units: 'uV^2',
+                method: 'Welch PSD (Hann window, 2 s segments, 50% overlap) integrated over each band',
+                scope: analysisResults.bandPowerScope || null,
+                channels: analysisResults.bandPowers.map((bands, index) => ({
+                    channel: labels[channels[index]] ?? null,
+                    bands
+                })),
+                average: analysisResults.avgBandPowers || null
+            };
+        }
+        if (analysisResults.spectrumData) {
+            results.spectrum = {
+                units: 'uV^2/Hz',
+                frequencies: Array.from(analysisResults.spectrumData.freqs),
+                channels: analysisResults.spectrumData.datasets.map(ds => ({ channel: ds.label, psd: Array.from(ds.psd) }))
+            };
+        }
+        return results;
+    },
+
     // export json
     exportJSON(eegData, analysisResults = {}, options = {}) {
         const scope = this._resolveSignalScope(eegData, options);
@@ -139,12 +181,9 @@ const EEGExport = {
             }))
         };
 
-        if (analysisResults.statistics) {
-            output.statistics = analysisResults.statistics;
-        }
-        if (analysisResults.bandPowers) {
-            output.bandPowers = analysisResults.bandPowers;
-        }
+        const labelled = this._labelledResults(eegData, analysisResults);
+        if (labelled.statistics) output.statistics = labelled.statistics;
+        if (labelled.bandPowers) output.bandPowers = labelled.bandPowers;
         if (analysisResults.hfo) {
             output.hfo = analysisResults.hfo;
         }
@@ -164,34 +203,32 @@ const EEGExport = {
 
     // export spectrum csv
     exportSpectrumCSV(freqs, psdDatasets, channelLabels) {
-        let csv = 'Frequency_Hz';
-        const usedLabels = [];
-
+        const header = ['Frequency_Hz'];
         for (let i = 0; i < psdDatasets.length; i++) {
             const label = psdDatasets[i].label || channelLabels[i] || `Ch${i + 1}`;
-            csv += `,${label}_Power`;
-            usedLabels.push(label);
+            header.push(this._csvCell(`${label}_PSD_uV2_per_Hz`));
         }
-        csv += '\n';
-
+        const rows = [header.join(',')];
+        // significant digits, not fixed decimals: high-frequency PSD values are often far below 1e-8
         for (let f = 0; f < freqs.length; f++) {
-            csv += freqs[f].toFixed(4);
+            const cells = [freqs[f].toFixed(4)];
             for (const ds of psdDatasets) {
-                csv += ',' + (ds.psd[f] || 0).toFixed(8);
+                const value = ds.psd[f];
+                cells.push(Number.isFinite(value) ? value.toPrecision(6) : '');
             }
-            csv += '\n';
+            rows.push(cells.join(','));
         }
 
-        this.downloadFile(csv, 'spectrum_data.csv', 'text/csv');
+        return this.downloadFile(rows.join('\n') + '\n', 'spectrum_data.csv', 'text/csv;charset=utf-8');
     },
 
     // export stats csv
     exportStatsCSV(channelLabels, statsArray) {
-        let csv = 'Channel,Mean_uV,Std_Dev,Variance,RMS,Min,Max,Peak_to_Peak,Skewness,Kurtosis,Zero_Crossings\n';
+        let csv = 'Channel,Mean_uV,Std_Dev_uV,Variance_uV2,RMS_uV,Min_uV,Max_uV,Peak_to_Peak_uV,Skewness,Excess_Kurtosis,Zero_Crossings\n';
 
         for (let i = 0; i < channelLabels.length; i++) {
             const s = statsArray[i];
-            csv += `${channelLabels[i]},${s.mean.toFixed(4)},${s.std.toFixed(4)},${s.variance.toFixed(4)},`;
+            csv += `${this._csvCell(channelLabels[i])},${s.mean.toFixed(4)},${s.std.toFixed(4)},${s.variance.toFixed(4)},`;
             csv += `${s.rms.toFixed(4)},${s.min.toFixed(4)},${s.max.toFixed(4)},${s.peakToPeak.toFixed(4)},`;
             csv += `${s.skewness.toFixed(4)},${s.kurtosis.toFixed(4)},${s.zeroCrossings}\n`;
         }
@@ -237,7 +274,7 @@ const EEGExport = {
         const info = [
             ['File', eegData.filename],
             ['Format', eegData.format],
-            ['Sample Rate', `${eegData.sampleRate} Hz`],
+            ['Sample Rate', `${EEGParsers.formatRate(eegData.sampleRate)} Hz`],
             ['Duration', `${eegData.duration.toFixed(1)} seconds`],
             ['Channels', `${eegData.channelLabels.length}`],
             ['Total Samples', `${eegData.numSamples}`],
@@ -370,8 +407,7 @@ const EEGExport = {
         const { channelLabels, sampleRate } = eegData;
         const data = filteredData || eegData.channelData;
 
-        const startSample = Math.max(0, Math.floor(startTime * sampleRate));
-        const endSample = Math.min(data[0].length, Math.ceil(endTime * sampleRate));
+        const { startSample, endSample } = this._sampleBounds(startTime, endTime, sampleRate, data[0].length);
 
         if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endSample <= startSample) return false;
         const csv = this._buildSignalCSV(channelLabels, data, sampleRate, startSample, endSample);
@@ -383,33 +419,40 @@ const EEGExport = {
     },
 
     // export band power CSV
-    exportBandPowerCSV(channelLabels, bandPowers) {
+    exportBandPowerCSV(channelLabels, bandPowers, meta = {}) {
         const bandNames = ['delta', 'theta', 'alpha', 'beta', 'gamma'];
-        const bandRanges = {
-            delta: '0.5 to 4 Hz',
-            theta: '4 to 8 Hz',
-            alpha: '8 to 13 Hz',
-            beta: '13 to 30 Hz',
-            gamma: '30 to 100 Hz'
+        const nyquist = Number(meta.sampleRate) > 0 ? meta.sampleRate / 2 : Infinity;
+        // the range actually integrated: a band above Nyquist is cut off there
+        const rangeText = band => {
+            const high = Math.min(band.high, nyquist);
+            if (!(high > band.low)) return 'above Nyquist (not recorded)';
+            return `${band.low} to ${Number(high.toFixed(2))} Hz`;
         };
+        const scope = meta.scope || {};
+        const scopeCells = [
+            this._csvCell(scope.mode === 'visible' ? 'visible window' : scope.mode ? 'full recording' : ''),
+            this._csvCell(scope.source || ''),
+            Number.isFinite(scope.startTime) ? scope.startTime.toFixed(3) : '',
+            Number.isFinite(scope.endTime) ? scope.endTime.toFixed(3) : ''
+        ].join(',');
 
         let csv = 'Channel';
         for (const name of bandNames) {
             csv += `,${name}_power_uV2,${name}_range`;
         }
-        csv += ',total_power_uV2';
+        csv += ',total_power_uV2,scope,signal_source,start_seconds,end_seconds';
         csv += '\n';
 
         for (let i = 0; i < channelLabels.length; i++) {
-            csv += channelLabels[i];
+            csv += this._csvCell(channelLabels[i]);
             const bp = bandPowers[i];
             let total = 0;
             for (const name of bandNames) {
                 const power = bp[name].power;
                 total += power;
-                csv += `,${power.toFixed(6)},${bandRanges[name]}`;
+                csv += `,${power.toPrecision(6)},${rangeText(bp[name])}`;
             }
-            csv += `,${total.toFixed(6)}`;
+            csv += `,${total.toPrecision(6)},${scopeCells}`;
             csv += '\n';
         }
 
@@ -421,7 +464,7 @@ const EEGExport = {
         csv += '\n';
 
         for (let i = 0; i < channelLabels.length; i++) {
-            csv += channelLabels[i];
+            csv += this._csvCell(channelLabels[i]);
             const bp = bandPowers[i];
             const total = bandNames.reduce((s, k) => s + bp[k].power, 0);
             for (const name of bandNames) {
@@ -431,7 +474,7 @@ const EEGExport = {
             csv += '\n';
         }
 
-        this.downloadFile(csv, 'band_power_analysis.csv', 'text/csv');
+        return this.downloadFile(csv, 'band_power_analysis.csv', 'text/csv;charset=utf-8');
     },
 
     exportHighResPNG(canvas, filename, multiplier) {
@@ -482,31 +525,8 @@ const EEGExport = {
             }
         };
 
-        if (analysisResults.statistics) {
-            output.analysis = output.analysis || {};
-            output.analysis.statistics = analysisResults.statistics;
-        }
-
-        if (analysisResults.bandPowers) {
-            output.analysis = output.analysis || {};
-            output.analysis.bandPowers = analysisResults.bandPowers;
-        }
-
-        if (analysisResults.avgBandPowers) {
-            output.analysis = output.analysis || {};
-            output.analysis.averageBandPowers = analysisResults.avgBandPowers;
-        }
-
-        if (analysisResults.spectrumData) {
-            output.analysis = output.analysis || {};
-            output.analysis.spectrum = {
-                frequencies: Array.from(analysisResults.spectrumData.freqs),
-                channels: analysisResults.spectrumData.datasets.map(ds => ({
-                    channel: ds.label,
-                    psd: Array.from(ds.psd)
-                }))
-            };
-        }
+        const labelled = this._labelledResults(eegData, analysisResults);
+        if (Object.keys(labelled).length) output.analysis = labelled;
 
         if (analysisResults.hfo) {
             output.analysis = output.analysis || {};
@@ -726,15 +746,30 @@ const EEGExport = {
         return this.downloadFile(lines.join('\n') + '\n', `${this._safeBaseName(eegData.filename)}_hfo_channel_rates.csv`, 'text/csv;charset=utf-8');
     },
 
+    // BIDS channel type from the label (and EDF transducer field when there is one)
+    bidsChannelType(label, transducer = '') {
+        const text = `${label} ${transducer}`.toUpperCase();
+        if (/\b(ECG|EKG)/.test(text)) return 'ECG';
+        if (/\bEOG|\b(HEOG|VEOG|LOC|ROC)\b/.test(text)) return 'EOG';
+        if (/\bEMG|\bCHIN\b/.test(text)) return 'EMG';
+        if (/\b(RESP|THOR|ABD|AIRFLOW|NASAL)/.test(text)) return 'RESP';
+        if (/\b(TRIG|STI\d*|EVENT|MARKER)\b/.test(text)) return 'TRIG';
+        if (/\b(SPO2|SAO2|PULSE|PLETH|HR|BPM|TEMP|PHOTIC|LIGHT|POS|BODY)\b/.test(text)) return 'MISC';
+        return 'EEG';
+    },
+
     exportBIDSChannelsTSV(eegData, badChannels = []) {
         const bad = new Set(badChannels);
-        const rows = ['name\ttype\tunits\tstatus\tstatus_description'];
+        const units = eegData.metadata?.channelUnits || [];
+        const transducers = eegData.metadata?.channelTransducers || [];
+        const rows = ['name\ttype\tunits\tsampling_frequency\tstatus\tstatus_description'];
         eegData.channelLabels.forEach((label, index) => {
             const isBad = bad.has(index);
             rows.push([
                 this._tsvCell(label),
-                'EEG',
-                'uV',
+                this.bidsChannelType(label, transducers[index]),
+                this._tsvCell(units[index] || 'uV'),
+                this._tsvCell(EEGParsers.formatRate(eegData.sampleRate)),
                 isBad ? 'bad' : 'good',
                 isBad ? 'Marked bad during manual NeuroScope review' : 'n/a'
             ].join('\t'));
@@ -769,12 +804,11 @@ const EEGExport = {
         return this.downloadFile(JSON.stringify(output, null, 2), `${this._safeBaseName(eegData.filename)}_annotations.json`, 'application/json');
     },
 
-    exportAnnotatedSignalBundle(eegData, filteredData, annotation) {
+    exportAnnotatedSignalBundle(eegData, filteredData, annotation, currentFilter = null) {
         if (!eegData || !annotation || Number(annotation.duration) <= 0) return false;
         const startTime = Math.max(0, Number(annotation.onset) || 0);
         const endTime = Math.min(eegData.duration, startTime + Number(annotation.duration));
-        const startSample = Math.max(0, Math.floor(startTime * eegData.sampleRate));
-        const endSample = Math.min(eegData.numSamples, Math.ceil(endTime * eegData.sampleRate));
+        const { startSample, endSample } = this._sampleBounds(startTime, endTime, eegData.sampleRate, eegData.numSamples);
         if (endSample <= startSample) return false;
 
         const affectedLabels = Array.isArray(annotation.channels) && annotation.channels.length
@@ -785,7 +819,13 @@ const EEGExport = {
             .filter(item => !affectedLabels || affectedLabels.has(item.label));
         if (!channelIndices.length) return false;
 
-        const useFiltered = annotation.workspaceSnapshot?.signalState === 'filtered' && filteredData;
+        // Export the filtered samples only if the filter in use now is the one the annotation was
+        // made with; otherwise the bundle would label a different filter's output as its data.
+        const snapshot = annotation.workspaceSnapshot || {};
+        const wantedFilter = snapshot.filter?.description || null;
+        const activeFilter = currentFilter?.description || null;
+        const wantsFiltered = snapshot.signalState === 'filtered';
+        const useFiltered = Boolean(wantsFiltered && filteredData && (!wantedFilter || wantedFilter === activeFilter));
         const sourceData = useFiltered ? filteredData : eegData.channelData;
         const output = {
             schemaVersion: 1,
@@ -803,6 +843,12 @@ const EEGExport = {
                 : 'Not flagged for exclusion',
             signal: {
                 source: useFiltered ? 'filtered' : 'raw',
+                filter: useFiltered ? activeFilter : null,
+                note: wantsFiltered && !useFiltered
+                    ? `The annotation was made on filtered data (${wantedFilter || 'filter not recorded'}), which is not the filter applied now, so raw samples are exported.`
+                    : null,
+                units: 'uV',
+                sampleRate: eegData.sampleRate,
                 startTime,
                 endTime,
                 channels: channelIndices.map(({ label, index }) => ({

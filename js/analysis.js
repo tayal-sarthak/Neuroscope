@@ -56,10 +56,17 @@ const EEGAnalysis = {
         }
     },
 
-    // welch psd
-    welchPSD(signal, sampleRate, windowSize = 256, overlap = 0.5, windowType = 'hanning') {
+    // Default analysis window: 2 s gives 0.5 Hz resolution at any sampling rate. A fixed
+    // sample count (e.g. 256) would be 7.8 Hz wide at 2 kHz and leave delta/alpha with no bins.
+    defaultSpectralWindow(sampleRate) {
+        return Math.max(16, Math.round(2 * sampleRate));
+    },
+
+    // welch psd: one-sided density (units²/Hz), each segment mean-removed like scipy.signal.welch
+    welchPSD(signal, sampleRate, windowSize = null, overlap = 0.5, windowType = 'hanning') {
         const n = signal.length;
-        const step = Math.floor(windowSize * (1 - overlap));
+        if (!windowSize) windowSize = this.defaultSpectralWindow(sampleRate);
+        const step = Math.max(1, Math.floor(windowSize * (1 - overlap)));
         const numSegments = Math.floor((n - windowSize) / step) + 1;
 
         if (numSegments < 1) {
@@ -79,8 +86,13 @@ const EEGAnalysis = {
             const start = seg * step;
             const segData = new Float64Array(N);
 
+            // remove the segment mean so a DC offset does not leak into the lowest (delta) bins
+            let mean = 0;
+            for (let i = 0; i < windowSize; i++) mean += signal[start + i];
+            mean /= windowSize;
+
             for (let i = 0; i < windowSize; i++) {
-                segData[i] = signal[start + i] * window[i];
+                segData[i] = (signal[start + i] - mean) * window[i];
             }
 
             const { re, im } = this.fft(segData);
@@ -106,14 +118,22 @@ const EEGAnalysis = {
         return { freqs, psd };
     },
 
+    // single windowed periodogram, scaled like welchPSD so both methods agree
     directPSD(signal, sampleRate, windowType = 'hanning') {
         const n = signal.length;
         const N = this.nextPow2(n);
         const window = this.getWindow(n, windowType);
         const windowed = new Float64Array(N);
 
+        let mean = 0;
+        for (let i = 0; i < n; i++) mean += signal[i];
+        mean /= n || 1;
+
+        // normalise by window energy, not n: a Hann window otherwise reads 2.7× too low
+        let windowEnergy = 0;
         for (let i = 0; i < n; i++) {
-            windowed[i] = signal[i] * window[i];
+            windowed[i] = (signal[i] - mean) * window[i];
+            windowEnergy += window[i] * window[i];
         }
 
         const { re, im } = this.fft(windowed);
@@ -123,9 +143,12 @@ const EEGAnalysis = {
         const freqRes = sampleRate / N;
 
         for (let i = 0; i <= N / 2; i++) {
-            psd[i] = (2 * (re[i] * re[i] + im[i] * im[i])) / (sampleRate * n);
+            psd[i] = (2 * (re[i] * re[i] + im[i] * im[i])) / (sampleRate * (windowEnergy || 1));
             freqs[i] = i * freqRes;
         }
+        // DC and Nyquist have no mirrored negative-frequency half
+        psd[0] /= 2;
+        if (N > 1) psd[N / 2] /= 2;
 
         return { freqs, psd };
     },
@@ -165,6 +188,9 @@ const EEGAnalysis = {
         const numFrames = Math.max(0, Math.floor((n - windowSize) / step) + 1);
         const N = this.nextPow2(windowSize);
         const window = this.getWindow(windowSize, 'hanning');
+        let windowEnergy = 0;
+        for (let i = 0; i < windowSize; i++) windowEnergy += window[i] * window[i];
+        const psdNorm = sampleRate * windowEnergy;
 
         const freqRes = sampleRate / N;
         const maxBin = Math.min(Math.floor(maxFreq / freqRes), N / 2);
@@ -174,30 +200,48 @@ const EEGAnalysis = {
         const times = [];
         const freqs = [];
 
-        for (let i = 0; i < numFreqBins; i++) {
+        // Bin 0 is left out: once each frame's mean is removed it holds no information, and a
+        // DC offset there would otherwise be the brightest row and compress the colour scale.
+        const firstBin = Math.min(1, maxBin);
+        for (let i = firstBin; i < numFreqBins; i++) {
             freqs.push(i * freqRes);
         }
 
         for (let frame = 0; frame < numFrames; frame++) {
             const start = frame * step;
-            times.push(start / sampleRate);
+            // each column describes its whole window, so time it at the window centre
+            times.push((start + windowSize / 2) / sampleRate);
+
+            let mean = 0;
+            for (let i = 0; i < windowSize; i++) mean += signal[start + i];
+            mean /= windowSize;
 
             const segData = new Float64Array(N);
             for (let i = 0; i < windowSize; i++) {
-                segData[i] = signal[start + i] * window[i];
+                segData[i] = (signal[start + i] - mean) * window[i];
             }
 
             const { re, im } = this.fft(segData);
-            const power = new Float64Array(numFreqBins);
+            const power = new Float64Array(numFreqBins - firstBin);
 
-            for (let i = 0; i < numFreqBins; i++) {
-                power[i] = 10 * Math.log10((re[i] * re[i] + im[i] * im[i]) / N + 1e-20);
+            // one-sided PSD in dB re 1 µV²/Hz, scaled the same way as welchPSD
+            for (let i = firstBin; i < numFreqBins; i++) {
+                const sides = (i === 0 || i === N / 2) ? 1 : 2;
+                const density = sides * (re[i] * re[i] + im[i] * im[i]) / psdNorm;
+                power[i - firstBin] = 10 * Math.log10(density + 1e-20);
             }
 
             spectrogram.push(power);
         }
 
-        return { spectrogram, times, freqs };
+        return {
+            spectrogram,
+            times,
+            freqs,
+            timeStep: step / sampleRate,
+            freqStep: freqRes,
+            windowSeconds: windowSize / sampleRate
+        };
     },
 
     // butterworth iir filter
@@ -232,27 +276,52 @@ const EEGAnalysis = {
         return filtered;
     },
 
+    // Butterworth prototype as second-order sections (plus one first-order section for odd orders).
+    // Even orders: pole angles π(2k+1)/(2n); odd orders: kπ/n plus a real pole.
+    _butterworthSections(sampleRate, freq, type, order) {
+        const sections = [];
+        const n = Math.max(1, Math.round(order));
+        const pairs = Math.floor(n / 2);
+        for (let k = 0; k < pairs; k++) {
+            const theta = n % 2 === 0 ? Math.PI * (2 * k + 1) / (2 * n) : Math.PI * (k + 1) / n;
+            sections.push(this._biquadCoeffs(sampleRate, freq, type, 1 / (2 * Math.cos(theta))));
+        }
+        if (n % 2 === 1) {
+            const K = Math.tan(Math.PI * freq / sampleRate);
+            const norm = 1 / (1 + K);
+            sections.push(type === 'lowpass'
+                ? { b0: K * norm, b1: K * norm, b2: 0, a1: (K - 1) * norm, a2: 0 }
+                : { b0: norm, b1: -norm, b2: 0, a1: (K - 1) * norm, a2: 0 });
+        }
+        return sections;
+    },
+
+    // Zero-phase filtering as scipy.signal.filtfilt: odd-reflected padding at both ends and
+    // steady-state initial conditions, so a DC offset or a non-zero first sample does not
+    // produce a large transient at the start and end of the recording.
+    _filtfilt(signal, sections, padLength) {
+        const n = signal.length;
+        if (n === 0) return new Float64Array(0);
+        const pad = Math.max(0, Math.min(n - 1, Math.round(padLength)));
+        const extended = new Float64Array(n + 2 * pad);
+        for (let i = 0; i < pad; i++) {
+            extended[i] = 2 * signal[0] - signal[pad - i];
+            extended[n + pad + i] = 2 * signal[n - 1] - signal[n - 2 - i];
+        }
+        extended.set(signal, pad);
+
+        let data = extended;
+        for (const c of sections) data = this._applyBiquad(data, c, true);
+        data.reverse();
+        for (const c of sections) data = this._applyBiquad(data, c, true);
+        data.reverse();
+        return data.slice(pad, pad + n);
+    },
+
     _biquadCascade(signal, sampleRate, freq, type, order) {
-        let data = new Float64Array(signal);
-        const numSections = Math.ceil(order / 2);
-
-        for (let section = 0; section < numSections; section++) {
-            const Q = 1 / (2 * Math.cos(Math.PI * (2 * section + 1) / (2 * order)));
-            const coeffs = this._biquadCoeffs(sampleRate, freq, type, Q);
-            data = this._applyBiquad(data, coeffs);
-        }
-
-        data = data.reverse();
-
-        for (let section = 0; section < numSections; section++) {
-            const Q = 1 / (2 * Math.cos(Math.PI * (2 * section + 1) / (2 * order)));
-            const coeffs = this._biquadCoeffs(sampleRate, freq, type, Q);
-            data = this._applyBiquad(data, coeffs);
-        }
-
-        data = data.reverse();
-
-        return data;
+        const sections = this._butterworthSections(sampleRate, freq, type, order);
+        // about three cutoff periods covers the filter's settling time
+        return this._filtfilt(signal, sections, 3 * sampleRate / Math.max(freq, 0.05));
     },
 
     _biquadCoeffs(sampleRate, freq, type, Q) {
@@ -284,10 +353,18 @@ const EEGAnalysis = {
         };
     },
 
-    _applyBiquad(signal, c) {
+    _applyBiquad(signal, c, steadyStart = false) {
         const n = signal.length;
         const out = new Float64Array(n);
         let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+
+        // start as if the first sample had been constant forever (scipy lfilter_zi)
+        if (steadyStart && n > 0) {
+            const denominator = 1 + c.a1 + c.a2;
+            const dcGain = Math.abs(denominator) > 1e-12 ? (c.b0 + c.b1 + c.b2) / denominator : 0;
+            x1 = x2 = signal[0];
+            y1 = y2 = dcGain * signal[0];
+        }
 
         for (let i = 0; i < n; i++) {
             const x0 = signal[i];
@@ -314,12 +391,8 @@ const EEGAnalysis = {
             a2: (1 - alpha) / a0
         };
 
-        let data = this._applyBiquad(signal, coeffs);
-        data = data.reverse();
-        data = this._applyBiquad(data, coeffs);
-        data = data.reverse();
-
-        return data;
+        // ring-down time of a notch is about 1/(π·bandwidth); pad a few of those
+        return this._filtfilt(signal, [coeffs], 3 * sampleRate / Math.max(bandwidth, 0.1));
     },
 // freq response magnitude db
     
@@ -354,13 +427,9 @@ const EEGAnalysis = {
     },
 
     _cascadeResponse(w, sampleRate, freq, type, order) {
-        const numSections = Math.ceil(order / 2);
         let totalMag = 1;
 
-        for (let section = 0; section < numSections; section++) {
-            const Q = 1 / (2 * Math.cos(Math.PI * (2 * section + 1) / (2 * order)));
-            const coeffs = this._biquadCoeffs(sampleRate, freq, type, Q);
-
+        for (const coeffs of this._butterworthSections(sampleRate, freq, type, order)) {
             const cosw = Math.cos(w);
             const sinw = Math.sin(w);
             const cos2w = Math.cos(2 * w);
@@ -416,29 +485,31 @@ const EEGAnalysis = {
 
         let sum = 0, sumSq = 0;
         let min = Infinity, max = -Infinity;
-        let zeroCrossings = 0;
 
         for (let i = 0; i < n; i++) {
             sum += signal[i];
             sumSq += signal[i] * signal[i];
             if (signal[i] < min) min = signal[i];
             if (signal[i] > max) max = signal[i];
-            if (i > 0 && ((signal[i] >= 0 && signal[i - 1] < 0) || (signal[i] < 0 && signal[i - 1] >= 0))) {
-                zeroCrossings++;
-            }
         }
 
         const mean = sum / n;
-        const variance = sumSq / n - mean * mean;
-        const std = Math.sqrt(Math.max(0, variance));
         const rms = Math.sqrt(sumSq / n);
 
-        let m3 = 0, m4 = 0;
+        // central moments from deviations (E[x²]−mean² cancels badly with large DC offsets);
+        // zero crossings are counted on the mean-removed signal so a DC offset does not hide them
+        let m2 = 0, m3 = 0, m4 = 0;
+        let zeroCrossings = 0;
         for (let i = 0; i < n; i++) {
             const d = signal[i] - mean;
-            m3 += d * d * d;
-            m4 += d * d * d * d;
+            if (i > 0 && (d >= 0) !== (signal[i - 1] - mean >= 0)) zeroCrossings++;
+            const d2 = d * d;
+            m2 += d2;
+            m3 += d2 * d;
+            m4 += d2 * d2;
         }
+        const variance = m2 / n;
+        const std = Math.sqrt(variance);
         const skewness = std > 0 ? (m3 / n) / (std * std * std) : 0;
         const kurtosis = std > 0 ? (m4 / n) / (std * std * std * std) - 3 : 0;
 
@@ -456,7 +527,7 @@ const EEGAnalysis = {
         };
     },
 
-    computeSignalQuality(signal) {
+    computeSignalQuality(signal, sampleRate = 256) {
         const stats = this.computeStatistics(signal);
         if (!signal.length) {
             return { ...stats, flatRatio: 1, repeatedExtremeRatio: 0, flags: ['Empty signal'] };
@@ -464,16 +535,18 @@ const EEGAnalysis = {
 
         const transitionThreshold = Math.max(0.01, (stats.std || 0) * 0.0001);
         const extremeThreshold = Math.max(0.001, (stats.peakToPeak || 0) * 0.000001);
+        // compare samples ~1/256 s apart so oversampled, quantised recordings are not read as flat
+        const lag = Math.max(1, Math.round(sampleRate / 256));
         let flatTransitions = 0;
         let repeatedExtremes = 0;
         for (let i = 1; i < signal.length; i++) {
-            if (Math.abs(signal[i] - signal[i - 1]) <= transitionThreshold) flatTransitions++;
+            if (i >= lag && Math.abs(signal[i] - signal[i - lag]) <= transitionThreshold) flatTransitions++;
             if (Math.abs(signal[i] - stats.min) <= extremeThreshold || Math.abs(signal[i] - stats.max) <= extremeThreshold) {
                 repeatedExtremes++;
             }
         }
 
-        const flatRatio = flatTransitions / Math.max(1, signal.length - 1);
+        const flatRatio = flatTransitions / Math.max(1, signal.length - lag);
         const repeatedExtremeRatio = repeatedExtremes / Math.max(1, signal.length - 1);
         const flags = [];
         if (stats.peakToPeak < 1 || flatRatio > 0.98) flags.push('Possible flat signal');
@@ -504,7 +577,7 @@ const EEGAnalysis = {
 
             channelData.forEach((signal, channelIndex) => {
                 const interval = signal.subarray(startSample, endSample);
-                const quality = this.computeSignalQuality(interval);
+                const quality = this.computeSignalQuality(interval, sampleRate);
                 if (quality.flags.includes('Possible flat signal')) channelsByFlag.flat.push(channelIndex);
                 if (quality.flags.includes('Large amplitude range')) channelsByFlag.amplitude.push(channelIndex);
                 if (quality.flags.includes('Possible clipping')) channelsByFlag.clipping.push(channelIndex);
@@ -515,12 +588,15 @@ const EEGAnalysis = {
                 );
                 if (lineNoiseRatio > 0.22) channelsByFlag.line_noise.push(channelIndex);
 
+                // Differences are taken ~1/256 s apart at any sampling rate. Neighbouring samples at
+                // 2 kHz differ far less than at 256 Hz, which hid muscle artifact above 256 Hz.
+                const lag = Math.max(1, Math.round(sampleRate / 256));
                 let differenceEnergy = 0;
-                for (let i = 1; i < interval.length; i++) {
-                    const difference = interval[i] - interval[i - 1];
+                for (let i = lag; i < interval.length; i++) {
+                    const difference = interval[i] - interval[i - lag];
                     differenceEnergy += difference * difference;
                 }
-                const differenceRms = Math.sqrt(differenceEnergy / Math.max(1, interval.length - 1));
+                const differenceRms = Math.sqrt(differenceEnergy / Math.max(1, interval.length - lag));
                 const highFrequencyRatio = quality.std > 0 ? differenceRms / (quality.std * Math.SQRT2) : 0;
                 if (quality.peakToPeak > 20 && highFrequencyRatio > 0.68) channelsByFlag.muscle.push(channelIndex);
             });
@@ -579,24 +655,28 @@ const EEGAnalysis = {
     },
 
     _variance(arr) {
-        let sum = 0, sumSq = 0;
-        for (let i = 0; i < arr.length; i++) {
-            sum += arr[i];
-            sumSq += arr[i] * arr[i];
-        }
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) sum += arr[i];
         const mean = sum / arr.length;
-        return sumSq / arr.length - mean * mean;
+        let m2 = 0;
+        for (let i = 0; i < arr.length; i++) {
+            const d = arr[i] - mean;
+            m2 += d * d;
+        }
+        return m2 / arr.length;
     },
 
     // coherence two channels
-    coherence(signal1, signal2, sampleRate, windowSize = 256) {
+    coherence(signal1, signal2, sampleRate, windowSize = null) {
+        if (!windowSize) windowSize = this.defaultSpectralWindow(sampleRate);
         const n = Math.min(signal1.length, signal2.length);
-        const step = Math.floor(windowSize * 0.5);
+        const step = Math.max(1, Math.floor(windowSize * 0.5));
         const numSegments = Math.floor((n - windowSize) / step) + 1;
         const N = this.nextPow2(windowSize);
         const window = this.getWindow(windowSize, 'hanning');
 
-        if (numSegments < 1) {
+        // with a single segment magnitude-squared coherence is identically 1 at every frequency
+        if (numSegments < 2) {
             return { freqs: new Float64Array(0), coherence: new Float64Array(0) };
         }
 
@@ -639,18 +719,24 @@ const EEGAnalysis = {
         return { freqs, coherence: coh };
     },
 
-    averageReference(channelData) {
-        const numChannels = channelData.length;
+    // Common average over scalp electrodes only. ECG/EMG/EOG/photic and other non-EEG
+    // channels would contaminate the average, so they are neither averaged nor re-referenced.
+    // Falls back to all channels when fewer than three labels are recognisable.
+    averageReference(channelData, channelLabels = []) {
         const numSamples = channelData[0].length;
         const result = channelData.map(ch => new Float64Array(ch));
+        const scalp = channelData
+            .map((_, c) => c)
+            .filter(c => this.standardElectrodeName(channelLabels[c]) !== null);
+        const members = scalp.length >= 3 ? scalp : channelData.map((_, c) => c);
 
         for (let s = 0; s < numSamples; s++) {
             let avg = 0;
-            for (let c = 0; c < numChannels; c++) {
+            for (const c of members) {
                 avg += channelData[c][s];
             }
-            avg /= numChannels;
-            for (let c = 0; c < numChannels; c++) {
+            avg /= members.length;
+            for (const c of members) {
                 result[c][s] -= avg;
             }
         }
@@ -671,9 +757,12 @@ const EEGAnalysis = {
             ['Fz', 'Cz'], ['Cz', 'Pz']
         ];
 
+        // 10-10 names for the same temporal/parietal sites
+        const alias = { T7: 'T3', T8: 'T4', P7: 'T5', P8: 'T6' };
         const labelMap = {};
         channelLabels.forEach((label, idx) => {
-            labelMap[label.toUpperCase()] = idx;
+            const name = this.standardElectrodeName(label);
+            if (name && labelMap[alias[name] || name] === undefined) labelMap[alias[name] || name] = idx;
         });
 
         for (const [ch1, ch2] of bipolarChains) {
@@ -689,21 +778,131 @@ const EEGAnalysis = {
             }
         }
 
+        // Subtracting arbitrary neighbouring channels is not a montage (and double-differences
+        // recordings that are already bipolar), so report that no chain could be built instead.
         if (newData.length === 0) {
-            for (let i = 0; i < channelData.length - 1; i++) {
-                const diff = new Float64Array(channelData[i].length);
-                for (let j = 0; j < diff.length; j++) {
-                    diff[j] = channelData[i][j] - channelData[i + 1][j];
-                }
-                newData.push(diff);
-                newLabels.push(`${channelLabels[i]}-${channelLabels[i + 1]}`);
-            }
+            return { channelData, channelLabels, matched: false };
         }
 
-        return { channelData: newData, channelLabels: newLabels };
+        return { channelData: newData, channelLabels: newLabels, matched: true };
     },
 
     // Utils
+
+    // 2-D scalp positions for every name in STANDARD_ELECTRODES, nose up, left on the left.
+    // Built on a unit sphere with Fpz, T7, Oz and T8 on the equator and Cz at the pole:
+    // each row (AF, F, FC, C, CP, P, PO) runs along the circle through its two lateral
+    // ends and its midline electrode, divided into equal steps as in the 10-10 system
+    // (Oostenveld & Praamstra 2001). The sphere is then drawn with an azimuthal-equidistant
+    // projection from Cz, so the equator lands on the head outline (radius 1) and the
+    // inferior ring (F9, T9, P9 ...) just outside it.
+    electrodePositions2D() {
+        if (this._electrodePositionCache) return this._electrodePositionCache;
+        const deg = Math.PI / 180;
+        const onSphere = (latitude, azimuth) => [
+            Math.sin(azimuth * deg) * Math.cos(latitude * deg),
+            Math.cos(azimuth * deg) * Math.cos(latitude * deg),
+            Math.sin(latitude * deg)
+        ];
+        // midline: Fpz (0) to Oz (180) over the vertex in 10% steps of the nasion–inion arc
+        const midline = travel => [0, Math.cos(travel * deg), Math.sin(travel * deg)];
+        const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        const arcPoint = (end, mid, other, t) => {
+            let n = cross(sub(other, end), sub(mid, end));
+            const len = Math.hypot(n[0], n[1], n[2]);
+            n = n.map(v => v / len);
+            const offset = dot(n, end);
+            const c = n.map(v => v * offset);
+            const u = sub(mid, c);
+            const v = sub(end, c);
+            const phi = Math.acos(Math.max(-1, Math.min(1, dot(u, v) / (dot(u, u) || 1))));
+            if (phi < 1e-9) return mid;
+            const a = Math.sin((1 - t) * phi) / Math.sin(phi);
+            const b = Math.sin(t * phi) / Math.sin(phi);
+            return [0, 1, 2].map(i => c[i] + a * u[i] + b * v[i]);
+        };
+        const project = point => {
+            const polar = Math.acos(Math.max(-1, Math.min(1, point[2])));
+            const horizontal = Math.hypot(point[0], point[1]);
+            const r = polar / (Math.PI / 2);
+            if (horizontal < 1e-12) return [0, 0];
+            return [r * point[0] / horizontal, -r * point[1] / horizontal];
+        };
+
+        const sites = {};
+        const put = (name, point) => { sites[name] = project(point); };
+        put('FPZ', midline(0));
+        put('OZ', midline(180));
+        put('FP1', onSphere(0, -18));
+        put('FP2', onSphere(0, 18));
+        put('O1', onSphere(0, -162));
+        put('O2', onSphere(0, 162));
+        put('IZ', onSphere(-22.5, 180));
+        const rows = [
+            { prefix: 'AF', travel: 22.5, azimuth: 36, end: 'AF' },
+            { prefix: 'F', travel: 45, azimuth: 54, end: 'F' },
+            { prefix: 'FC', travel: 67.5, azimuth: 72, end: 'FT' },
+            { prefix: 'C', travel: 90, azimuth: 90, end: 'T' },
+            { prefix: 'CP', travel: 112.5, azimuth: 108, end: 'TP' },
+            { prefix: 'P', travel: 135, azimuth: 126, end: 'P' },
+            { prefix: 'PO', travel: 157.5, azimuth: 144, end: 'PO' }
+        ];
+        for (const row of rows) {
+            const mid = midline(row.travel);
+            const left = onSphere(0, -row.azimuth);
+            const right = onSphere(0, row.azimuth);
+            put(`${row.prefix}Z`, mid);
+            for (let k = 1; k <= 4; k++) {
+                const leftName = k === 4 ? `${row.end}7` : `${row.prefix}${2 * k - 1}`;
+                const rightName = k === 4 ? `${row.end}8` : `${row.prefix}${2 * k}`;
+                put(leftName, arcPoint(left, mid, right, k / 4));
+                put(rightName, arcPoint(right, mid, left, k / 4));
+            }
+            // inferior ring, 10% below the equator
+            put(`${row.end}9`, onSphere(-22.5, -row.azimuth));
+            put(`${row.end}10`, onSphere(-22.5, row.azimuth));
+        }
+        // 10-20 names for the temporal sites
+        sites.T3 = sites.T7;
+        sites.T4 = sites.T8;
+        sites.T5 = sites.P7;
+        sites.T6 = sites.P8;
+
+        const positions = {};
+        for (const name of this.STANDARD_ELECTRODES) {
+            if (sites[name]) positions[name] = sites[name];
+        }
+        this._electrodePositionCache = positions;
+        return positions;
+    },
+
+    STANDARD_ELECTRODES: new Set([
+        'FP1', 'FPZ', 'FP2', 'AF7', 'AF3', 'AFZ', 'AF4', 'AF8',
+        'F9', 'F7', 'F5', 'F3', 'F1', 'FZ', 'F2', 'F4', 'F6', 'F8', 'F10',
+        'FT9', 'FT7', 'FC5', 'FC3', 'FC1', 'FCZ', 'FC2', 'FC4', 'FC6', 'FT8', 'FT10',
+        'T9', 'T7', 'T3', 'C5', 'C3', 'C1', 'CZ', 'C2', 'C4', 'C6', 'T8', 'T4', 'T10',
+        'TP9', 'TP7', 'CP5', 'CP3', 'CP1', 'CPZ', 'CP2', 'CP4', 'CP6', 'TP8', 'TP10',
+        'P9', 'P7', 'T5', 'P5', 'P3', 'P1', 'PZ', 'P2', 'P4', 'P6', 'P8', 'T6', 'P10',
+        'PO7', 'PO3', 'POZ', 'PO4', 'PO8', 'O1', 'OZ', 'O2', 'IZ'
+    ]),
+
+    REFERENCE_SUFFIXES: new Set([
+        'REF', 'AVG', 'AV', 'AVE', 'AR', 'CAR', 'LE', 'RE', 'LR',
+        'A1', 'A2', 'M1', 'M2', 'A1A2', 'M1M2', 'A12', 'LINKED', 'ORG'
+    ]),
+
+    // 'EEG Fp1-REF', 'Fp1-A1', 'FP1' -> 'FP1'. Bipolar ('FP1-F7') and non-EEG labels -> null,
+    // because those cannot be placed at a single electrode position.
+    standardElectrodeName(label) {
+        const text = String(label || '').toUpperCase().trim().replace(/^(EEG|EXG)[\s_:]*/, '');
+        const parts = text.split(/\s*[-–]\s*/).map(part => part.replace(/\s+/g, '')).filter(Boolean);
+        if (!parts.length || !this.STANDARD_ELECTRODES.has(parts[0])) return null;
+        if (parts.length === 1) return parts[0];
+        if (parts.length === 2 && this.REFERENCE_SUFFIXES.has(parts[1])) return parts[0];
+        return null;
+    },
 
     nextPow2(n) {
         let p = 1;

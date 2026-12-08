@@ -244,3 +244,46 @@ test('imported BIDS and NeuroScope markings map onto channels and feed the compa
     assert.equal(result.tp, 1);
     assert.equal(result.f1, 1);
 });
+
+test('imports map repeated labels to the analysed channel and leave out artifact, uncertain, and blank-time rows', async () => {
+    const { app } = await workspace();
+    app.state.eegData.channelLabels = ['T8-P8', 'C3-P3', 'T8-P8'];
+    app.state.eegData.channelData.push(new Float64Array(5000));
+    const file = (name, text) => ({ name, text: async () => text });
+    const csv = [
+        'channel,onset_s,offset_s,duration_ms,decision,label,trial_type',
+        'T8-P8,1.00,1.05,50,accepted,hfo,ripple',
+        'T8-P8,2.00,2.05,50,marked,artifact,ripple',
+        'C3-P3,3.00,3.05,50,marked,uncertain,ripple',
+        'C3-P3,,3.55,50,accepted,hfo,ripple',
+        'C3-P3,4.00,,50,accepted,hfo,ripple'
+    ].join('\n');
+    await app.importHFOMarkings(file('own_export.csv', csv));
+    const imported = app.state.hfo.imported;
+    assert.deepEqual(JSON.parse(JSON.stringify(imported.events.map(item => [item.channelIndex, item.onset]))), [[0, 1], [1, 4]]);
+    assert.equal(imported.excluded, 2);
+    assert.equal(imported.skipped, 1);
+});
+
+test('confirmed rate counts overlapping confirmed events on a channel once', async () => {
+    const { app } = await workspace();
+    app.state.hfo.events = [
+        event({ id: 'r', status: 'accepted', onset: 1, offset: 1.06 }),
+        event({ id: 'fr', status: 'accepted', onset: 1.02, offset: 1.04, band: { key: 'fast_ripple', low: 250, high: 500 } }),
+        event({ id: 'mark', source: 'reviewer', status: undefined, label: 'hfo', onset: 1.01, offset: 1.05 }),
+        event({ id: 'later', status: 'accepted', onset: 3, offset: 3.05 })
+    ];
+    const row = app.hfoChannelSummary().find(item => item.channelIndex === 0);
+    assert.equal(row.confirmed, 2);
+});
+
+test('review vs detector agreement leaves out candidates that are still pending', async () => {
+    const { app } = await workspace();
+    app.state.hfo.run = { channels: [0], stats: {} };
+    const pending = Array.from({ length: 9 }, (_, i) => event({ id: `p${i}`, onset: 2 + i * 0.2, offset: 2.05 + i * 0.2 }));
+    app.state.hfo.events = [event({ id: 'a', status: 'accepted' }), ...pending];
+    app.state.hfo.compare = { reference: 'review', comparison: 'detector', rule: 'overlap' };
+    app.renderHFOAgreement();
+    assert.equal(app.state.hfo.lastAgreement.fp, 0);
+    assert.equal(app.state.hfo.lastAgreement.f1, 1);
+});

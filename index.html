@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&amp;display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="css/styles.css?v=20261003-2">
+    <link rel="stylesheet" href="css/styles.css?v=20261207-1">
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 </head>
@@ -932,7 +932,7 @@
             <div id="tab-timefreq" class="tab-content">
                 <div class="tab-header">
                     <h2>Spectrogram</h2>
-                    <p>Inspect how spectral power changes over time in one channel.</p>
+                    <p>Inspect how spectral power changes over time in one channel. Colour shows power density in dB re 1 µV²/Hz.</p>
                 </div>
                 <div class="timefreq-controls analysis-controls compact-controls">
                     <div class="control-group inline">
@@ -942,10 +942,10 @@
                     <div class="control-group inline">
                         <label for="timefreq-winsize">Window length</label>
                         <select id="timefreq-winsize" class="toolbar-select">
-                            <option value="128">128 samples</option>
-                            <option value="256" selected>256 samples</option>
-                            <option value="512">512 samples</option>
-                            <option value="1024">1024 samples</option>
+                            <option value="0.5">0.5 s (2 Hz resolution)</option>
+                            <option value="1" selected>1 s (1 Hz resolution)</option>
+                            <option value="2">2 s (0.5 Hz resolution)</option>
+                            <option value="4">4 s (0.25 Hz resolution)</option>
                         </select>
                     </div>
                     <div class="control-group inline">
@@ -1002,14 +1002,14 @@
                             <tr>
                                 <th>Channel</th>
                                 <th>Mean (µV)</th>
-                                <th>Standard deviation</th>
-                                <th>Variance</th>
-                                <th>RMS</th>
-                                <th>Min</th>
-                                <th>Max</th>
-                                <th>Peak-to-peak</th>
+                                <th>Standard deviation (µV)</th>
+                                <th>Variance (µV²)</th>
+                                <th>RMS (µV)</th>
+                                <th>Min (µV)</th>
+                                <th>Max (µV)</th>
+                                <th>Peak-to-peak (µV)</th>
                                 <th>Skewness</th>
-                                <th>Kurtosis</th>
+                                <th title="Fourth standardised moment minus 3, so a normal distribution scores 0">Excess kurtosis</th>
                                 <th>Zero crossings</th>
                             </tr>
                         </thead>
@@ -1279,12 +1279,12 @@
     </dialog>
 
     <!-- Scripts -->
-    <script src="js/parsers.js?v=20261003-2"></script>
-    <script src="js/analysis.js?v=20261003-2"></script>
-    <script src="js/hfo.js?v=20261003-2"></script>
-    <script src="js/visualization.js?v=20261003-2"></script>
-    <script src="js/export.js?v=20261003-2"></script>
-    <script src="js/app.js?v=20261003-2"></script>
-    <script src="js/hfo-review.js?v=20261003-2"></script>
+    <script src="js/parsers.js?v=20261207-1"></script>
+    <script src="js/analysis.js?v=20261207-1"></script>
+    <script src="js/hfo.js?v=20261207-1"></script>
+    <script src="js/visualization.js?v=20261207-1"></script>
+    <script src="js/export.js?v=20261207-1"></script>
+    <script src="js/app.js?v=20261207-1"></script>
+    <script src="js/hfo-review.js?v=20261207-1"></script>
 </body>
 </html>

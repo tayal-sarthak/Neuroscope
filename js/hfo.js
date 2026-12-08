@@ -18,7 +18,7 @@ const EEGHFO = {
             label: 'Hilbert + spectral check (Zurich)',
             short: 'Hilbert + spectral check',
             runner: 'detectZurich',
-            citation: 'Burnos et al. 2014, PLoS ONE 9:e94381; Fedele et al. 2017, Sci Rep 7:13836; scalp stage from Cserpan et al. 2021, Brain Commun 3:fcab052. NeuroScope uses a 4th-order zero-phase Butterworth band-pass in place of the published FIR, and a quiet-signal baseline in place of the Stockwell-entropy baseline. The threshold is set per epoch from that baseline; candidates must last long enough, show repeated oscillation peaks, have a spectral peak separated from lower frequencies, and, for scalp recordings, stay below the amplitude ceiling and stand out from their surroundings.',
+            citation: 'Burnos et al. 2014, PLoS ONE 9:e94381; Fedele et al. 2017, Sci Rep 7:13836; scalp stage from Cserpan et al. 2021, Brain Commun 3:fcab052. NeuroScope uses a 4th-order zero-phase Butterworth band-pass in place of the published FIR, and a quiet-signal baseline in place of the Stockwell-entropy baseline. The threshold is set per epoch from that baseline; candidates must last long enough, show repeated oscillation peaks, have a spectral peak separated from lower frequencies, and, for scalp recordings, stay below the amplitude ceiling, have no more than 500 µV of band-passed activity within ±0.5 s (an artifact guard NeuroScope adds), and stand out from their surroundings.',
             params: [
                 { key: 'epochSec', label: 'Epoch length', unit: 's', min: 10, max: 3600, step: 10, help: 'The threshold is recomputed for each epoch of each channel.' },
                 { key: 'thresholdPercentile', label: 'Threshold percentile', unit: '%', min: 90, max: 99.99, step: 0.1, help: 'Envelope percentile over quiet baseline samples. Lower values find more candidates.' },
@@ -29,7 +29,7 @@ const EEGHFO = {
                 { key: 'troughRatio', label: 'Trough / peak power', unit: '', min: 0.05, max: 1, step: 0.05, help: 'Spectral check: the trough below the HFO peak must be this much weaker. Set 1 to skip.' },
                 { key: 'peakRatio', label: 'Peak / low peak power', unit: '', min: 0, max: 5, step: 0.05, help: 'Spectral check: the HFO peak relative to the nearest lower-frequency peak. Set 0 to skip.' },
                 { key: 'minSnr', label: 'Signal-to-noise', unit: '', min: 0, max: 50, step: 0.5, help: 'Event power over the surrounding ±0.5 s. Set 0 to skip.' },
-                { key: 'amplitudeCeilingUv', label: 'Amplitude ceiling', unit: 'µV', min: 0, max: 5000, step: 1, help: 'Band-passed peaks above this are rejected as artifact. Scalp setting; 0 turns it off.' }
+                { key: 'amplitudeCeilingUv', label: 'Amplitude ceiling', unit: 'µV', min: 0, max: 5000, step: 1, help: 'Band-passed peaks above this, or more than 500 µV of band-passed range within ±0.5 s, are rejected as artifact. Scalp setting; 0 turns both checks off.' }
             ],
             defaults(electrodes) {
                 return electrodes === 'intracranial'
@@ -906,10 +906,14 @@ const EEGHFO = {
                 contextMin = Math.min(contextMin, filtered[i]);
                 contextMax = Math.max(contextMax, filtered[i]);
             }
-            const ceilingOk = !(params.amplitudeCeilingUv > 0 && maxAbs > params.amplitudeCeilingUv);
-            criteria.push(this.criterion('amplitude', 'Band-passed peak', maxAbs, 'µV', params.amplitudeCeilingUv > 0 ? `≤ ${params.amplitudeCeilingUv} µV` : 'no ceiling', ceilingOk));
-            criteria.push(this.criterion('contextRange', 'Band-passed range ±0.5 s', contextMax - contextMin, 'µV', '≤ 500 µV', contextMax - contextMin <= 500));
-            if (!ceilingOk || contextMax - contextMin > 500) {
+            // Both amplitude checks are scalp-stage rules: an amplitude ceiling of 0 (the
+            // intracranial setting) turns them off, as the setting's help text promises.
+            const scalpChecks = params.amplitudeCeilingUv > 0;
+            const ceilingOk = !(scalpChecks && maxAbs > params.amplitudeCeilingUv);
+            const contextOk = !(scalpChecks && contextMax - contextMin > 500);
+            criteria.push(this.criterion('amplitude', 'Band-passed peak', maxAbs, 'µV', scalpChecks ? `≤ ${params.amplitudeCeilingUv} µV` : 'no ceiling', ceilingOk));
+            criteria.push(this.criterion('contextRange', 'Band-passed range ±0.5 s', contextMax - contextMin, 'µV', scalpChecks ? '≤ 500 µV' : 'not checked', contextOk));
+            if (!ceilingOk || !contextOk) {
                 counts.amplitude++;
                 this.screen(screened, start, end, 'amplitude', ceilingOk ? 'artifact-sized activity nearby' : 'above the amplitude ceiling', criteria);
                 continue;
@@ -954,6 +958,7 @@ const EEGHFO = {
         const thresholds = [];
         const events = [];
         const screened = [];
+        const raw = [];
         for (let start = 0; start < n; start += epoch) {
             const end = n - (start + epoch) < epoch / 3 ? n : Math.min(n, start + epoch);
             const energy = this.meanStd(rms, start, end);
@@ -961,21 +966,24 @@ const EEGHFO = {
             const rectifiedStats = this.meanStd(rectified, start, end);
             const peakThreshold = rectifiedStats.mean + params.peakThresholdSd * rectifiedStats.std;
             thresholds.push({ start: start / sampleRate, end: end / sampleRate, threshold, peakThreshold });
-            const runs = this.mergeRuns(this.findRuns(rms, threshold, start, end), Math.round(params.mergeGapMs / 1000 * sampleRate));
-            counts.crossings += runs.length;
-            for (const [a, b] of runs) {
-                let rmsPeak = 0;
-                for (let i = a; i < b; i++) rmsPeak = Math.max(rmsPeak, rms[i]);
-                const criteria = [this.criterion('energy', 'RMS peak', rmsPeak / threshold, '× threshold', `> 1 (mean + ${params.thresholdSd} SD = ${threshold.toFixed(2)} µV)`, true)];
-                const durationMs = (b - a) / sampleRate * 1000;
-                criteria.push(this.criterion('duration', 'Duration', durationMs, 'ms', `> ${params.minDurationMs} ms`, durationMs > params.minDurationMs));
-                if (durationMs <= params.minDurationMs) { counts.duration++; continue; }
-                const peaks = this.countRectifiedPeaks(filtered, a, b, peakThreshold);
-                criteria.push(this.criterion('peaks', 'Rectified peaks', peaks, '', `≥ ${params.minPeaks} above mean + ${params.peakThresholdSd} SD`, peaks >= params.minPeaks));
-                if (peaks < params.minPeaks) { counts.peaks++; this.screen(screened, a, b, 'peaks', 'too few rectified peaks', criteria); continue; }
-                events.push({ start: a, end: b, threshold, criteria });
-            }
+            for (const [a, b] of this.findRuns(rms, threshold, start, end)) raw.push([a, b, threshold, peakThreshold]);
             if (end === n) break;
+        }
+        // merge across the whole recording so a burst crossing an epoch boundary stays one event
+        // (a run that touches the boundary is joined even when the merge gap is 0)
+        const runs = this.mergeRuns(raw, Math.max(1, Math.round(params.mergeGapMs / 1000 * sampleRate)));
+        counts.crossings = runs.length;
+        for (const [a, b, threshold, peakThreshold] of runs) {
+            let rmsPeak = 0;
+            for (let i = a; i < b; i++) rmsPeak = Math.max(rmsPeak, rms[i]);
+            const criteria = [this.criterion('energy', 'RMS peak', rmsPeak / threshold, '× threshold', `> 1 (mean + ${params.thresholdSd} SD = ${threshold.toFixed(2)} µV)`, true)];
+            const durationMs = (b - a) / sampleRate * 1000;
+            criteria.push(this.criterion('duration', 'Duration', durationMs, 'ms', `> ${params.minDurationMs} ms`, durationMs > params.minDurationMs));
+            if (durationMs <= params.minDurationMs) { counts.duration++; continue; }
+            const peaks = this.countRectifiedPeaks(filtered, a, b, peakThreshold);
+            criteria.push(this.criterion('peaks', 'Rectified peaks', peaks, '', `≥ ${params.minPeaks} above mean + ${params.peakThresholdSd} SD`, peaks >= params.minPeaks));
+            if (peaks < params.minPeaks) { counts.peaks++; this.screen(screened, a, b, 'peaks', 'too few rectified peaks', criteria); continue; }
+            events.push({ start: a, end: b, threshold, criteria });
         }
         return { events, thresholds, counts, rmsWindowSamples: width, screened };
     },
@@ -988,24 +996,28 @@ const EEGHFO = {
         const thresholds = [];
         const events = [];
         const screened = [];
+        const raw = [];
         for (let start = 0; start < n; start += epoch) {
             const end = n - (start + epoch) < epoch / 3 ? n : Math.min(n, start + epoch);
             const threshold = thresholdFor(start, end);
             thresholds.push({ start: start / sampleRate, end: end / sampleRate, threshold: threshold.value });
-            const runs = this.mergeRuns(this.findRuns(energy, threshold.value, start, end), Math.round((params.mergeGapMs || 0) / 1000 * sampleRate));
-            counts.crossings += runs.length;
-            for (const [a, b] of runs) {
-                let peak = 0;
-                for (let i = a; i < b; i++) peak = Math.max(peak, energy[i]);
-                const durationMs = (b - a) / sampleRate * 1000;
-                const criteria = [
-                    this.criterion('energy', labels.energy, peak / threshold.value, '× threshold', `> 1 (${threshold.rule})`, true),
-                    this.criterion('duration', 'Duration', durationMs, 'ms', `≥ ${params.minDurationMs} ms`, durationMs >= params.minDurationMs)
-                ];
-                if (durationMs < params.minDurationMs) { counts.duration++; continue; }
-                events.push({ start: a, end: b, threshold: threshold.value, criteria });
-            }
+            for (const [a, b] of this.findRuns(energy, threshold.value, start, end)) raw.push([a, b, threshold]);
             if (end === n) break;
+        }
+        // merge across the whole recording so a burst crossing an epoch boundary stays one event
+        // (a run that touches the boundary is joined even when the merge gap is 0)
+        const runs = this.mergeRuns(raw, Math.max(1, Math.round((params.mergeGapMs || 0) / 1000 * sampleRate)));
+        counts.crossings = runs.length;
+        for (const [a, b, threshold] of runs) {
+            let peak = 0;
+            for (let i = a; i < b; i++) peak = Math.max(peak, energy[i]);
+            const durationMs = (b - a) / sampleRate * 1000;
+            const criteria = [
+                this.criterion('energy', labels.energy, peak / threshold.value, '× threshold', `> 1 (${threshold.rule})`, true),
+                this.criterion('duration', 'Duration', durationMs, 'ms', `≥ ${params.minDurationMs} ms`, durationMs >= params.minDurationMs)
+            ];
+            if (durationMs < params.minDurationMs) { counts.duration++; continue; }
+            events.push({ start: a, end: b, threshold: threshold.value, criteria });
         }
         return { events, thresholds, counts, screened };
     },
@@ -1157,9 +1169,13 @@ const EEGHFO = {
                     const fit = this.gamma.fit(energy, indices);
                     if (!fit) break;
                     value = this.gamma.quantile(params.chfPercentile / 100, fit);
+                    // count only runs that still hold kept samples, so the loop stops once the fit settles
                     let removed = 0;
                     for (const [a, b] of this.findRuns(energy, value, start, end)) {
                         if (b - a <= minRun) continue;
+                        let fresh = false;
+                        for (let i = a; i < b && !fresh; i++) fresh = keep[i - start] === 1;
+                        if (!fresh) continue;
                         keep.fill(0, a - start, b - start);
                         removed++;
                     }
@@ -1674,12 +1690,26 @@ const EEGHFO = {
             if (count < k && agreedStart >= 0) { agreed.push([agreedStart, position]); agreedStart = -1; }
             if (count === 0 && anyStart >= 0) { unions.push({ start: anyStart, end: position, reachedK }); anyStart = -1; }
         }
-        const eroded = agreed
-            .map(([start, end]) => [start + tolerance, end - tolerance])
-            .filter(([start, end]) => end > start);
-        const intervals = this.mergeRuns(eroded, Math.round(0.010 * sampleRate));
         const order = members.map(member => member.detector);
         const overlapping = (detector, start, end) => (byDetector.get(detector) || []).filter(event => event.start < end && event.end > start);
+        // Shrinking the widened overlap back by the tolerance gives the true intersection when the
+        // events overlap. When they only come within the tolerance of each other, that shrink leaves
+        // nothing, so span the agreeing events instead of dropping an agreement the tolerance allows.
+        const eroded = agreed
+            .map(([start, end]) => {
+                if (end - start > 2 * tolerance) return [start + tolerance, end - tolerance];
+                let spanStart = Infinity;
+                let spanEnd = -Infinity;
+                for (const detector of order) {
+                    for (const event of overlapping(detector, start, end)) {
+                        spanStart = Math.min(spanStart, event.start);
+                        spanEnd = Math.max(spanEnd, event.end);
+                    }
+                }
+                return [spanStart, spanEnd];
+            })
+            .filter(([start, end]) => end > start);
+        const intervals = this.mergeRuns(eroded, Math.round(0.010 * sampleRate));
 
         const events = intervals.map(([start, end]) => {
             const foundBy = order.filter(detector => overlapping(detector, start, end).length);
@@ -1793,7 +1823,11 @@ const EEGHFO = {
         for (const event of sorted) {
             while (sorted[left].offset < event.onset - window) left++;
             const channels = new Set();
-            for (let i = left; i < sorted.length && sorted[i].onset <= event.offset + window; i++) channels.add(sorted[i].channelIndex);
+            for (let i = left; i < sorted.length && sorted[i].onset <= event.offset + window; i++) {
+                // a long event can hold `left` back; skip shorter ones that ended before this event
+                if (sorted[i].offset < event.onset - window) continue;
+                channels.add(sorted[i].channelIndex);
+            }
             if (channels.size >= Math.max(3, Math.ceil(channelCount / 2))) {
                 event.features.flags = event.features.flags || [];
                 if (!event.features.flags.some(flag => flag.startsWith('simultaneous'))) {

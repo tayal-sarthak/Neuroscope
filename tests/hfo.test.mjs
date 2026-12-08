@@ -344,3 +344,55 @@ test('gamma quantiles match known chi-square values', async () => {
     assert.ok(Math.abs(hfo.gamma.quantile(0.95, { k: 2, theta: 2 }) - 9.487729) < 1e-5);
     assert.ok(Math.abs(hfo.gamma.quantile(0.5, { k: 1, theta: 1 }) - Math.LN2) < 1e-9);
 });
+
+test('consensus counts detections within the tolerance as agreeing instead of dropping them', async () => {
+    const hfo = await loadDetector();
+    const sampleRate = 2000;
+    // zurich ends 5 ms before ste starts; the third detector is elsewhere
+    const fake = { zurich: [[1000, 1100]], ste: [[1110, 1200]], hilbert: [[5000, 5100]] };
+    hfo.runPrepared = (prepared, detector) => ({
+        events: (fake[detector] || []).map(([start, end]) => ({ start, end, features: { criteria: [], flags: [] } })),
+        stats: { screening: {} }
+    });
+    hfo.featuresFor = () => ({ flags: [] });
+    const prepared = { sampleRate, filteredStats: { std: 1 } };
+    const members = ['zurich', 'ste', 'hilbert'].map(detector => ({ detector, params: {} }));
+
+    const strict = hfo.detectConsensus(prepared, { members, minAgreement: 2, toleranceMs: 0 });
+    assert.equal(strict.events.length, 0);
+    assert.ok(strict.screened.length >= 2, 'without tolerance both are near-misses');
+
+    const tolerant = hfo.detectConsensus(prepared, { members, minAgreement: 2, toleranceMs: 10 });
+    assert.equal(tolerant.events.length, 1);
+    assert.deepEqual([tolerant.events[0].start, tolerant.events[0].end], [1000, 1200]);
+    assert.deepEqual([...tolerant.events[0].features.foundBy], ['zurich', 'ste']);
+
+    // overlapping events still give their true intersection
+    fake.ste = [[1050, 1200]];
+    const overlapping = hfo.detectConsensus(prepared, { members, minAgreement: 2, toleranceMs: 10 });
+    assert.deepEqual([overlapping.events[0].start, overlapping.events[0].end], [1050, 1100]);
+});
+
+test('a long event does not make earlier, already-finished events count as simultaneous', async () => {
+    const hfo = await loadDetector();
+    const make = (channelIndex, onset, offset) => ({ channelIndex, onset, offset, features: { flags: [] } });
+    const events = [make(0, 0, 10), make(1, 1, 1.03), make(2, 2, 2.03), make(3, 6, 6.03)];
+    hfo.flagMultichannel(events, 4, 2000);
+    for (const event of events.slice(1)) {
+        assert.equal(event.features.flags.length, 0, `channel ${event.channelIndex}: ${event.features.flags}`);
+    }
+});
+
+test('a burst on an epoch boundary stays one event in the epoch-based detectors', async () => {
+    const hfo = await loadDetector();
+    const sampleRate = 2000;
+    const band = { key: 'ripple', low: 80, high: 250 };
+    const signal = synthesize({ sampleRate, seconds: 30, noise: 5, bursts: [{ center: 10, duration: 0.06, frequency: 140, amplitude: 30 }], seed: 5 });
+    const prepared = hfo.prepareChannel(signal, sampleRate, { band });
+    for (const detector of ['hilbert', 'ste']) {
+        const result = hfo.runPrepared(prepared, detector, { ...hfo.defaultParams(detector), epochSec: 10 });
+        const near = result.events.filter(event => event.start / sampleRate < 10.1 && event.end / sampleRate > 9.9);
+        assert.equal(near.length, 1, `${detector}: ${JSON.stringify(near.map(event => [event.start, event.end]))}`);
+        assert.ok(near[0].start / sampleRate < 10 && near[0].end / sampleRate > 10, `${detector} event spans the boundary`);
+    }
+});

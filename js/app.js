@@ -644,6 +644,9 @@ const App = {
             const after = event.target.value;
             this.state.currentMontage = after;
             this.refreshSignalViewer();
+            if (after === 'bipolar' && this.state.bipolarUnavailable) {
+                this.showToast('No standard 10–20 referential channels (for example Fp1, F3, T3/T7) were found, so the double-banana chain cannot be built. Showing the recording as stored.', 'info');
+            }
             if (before !== after) {
                 const labels = { monopolar: 'Monopolar', average: 'Average reference', bipolar: 'Bipolar' };
                 this.recordHistory('montage', `Changed montage to ${labels[after] || after}`, labels[before] || before, labels[after] || after, {
@@ -1000,7 +1003,7 @@ const App = {
                     : null
             );
             if (exportBundle) {
-                const exported = EEGExport.exportAnnotatedSignalBundle(this.state.eegData, this.state.filteredData, annotation);
+                const exported = EEGExport.exportAnnotatedSignalBundle(this.state.eegData, this.state.filteredData, annotation, this.state.activeFilter);
                 this.showToast(
                     exported
                         ? `${edited ? 'Annotation updated' : 'Annotation saved'} and signal bundle download started`
@@ -1255,7 +1258,7 @@ const App = {
                 exportBundle.textContent = 'Export bundle';
                 exportBundle.setAttribute('aria-label', `Export annotated signal from ${annotation.onset.toFixed(2)} seconds`);
                 exportBundle.addEventListener('click', () => {
-                    const exported = EEGExport.exportAnnotatedSignalBundle(this.state.eegData, this.state.filteredData, annotation);
+                    const exported = EEGExport.exportAnnotatedSignalBundle(this.state.eegData, this.state.filteredData, annotation, this.state.activeFilter);
                     this.showToast(exported ? 'Annotated signal bundle download started' : 'The annotated signal bundle could not be prepared', exported ? 'success' : 'error');
                 });
                 actions.appendChild(exportBundle);
@@ -1677,7 +1680,10 @@ const App = {
         }
         const channels = results.bandPowerChannels || [];
         const labels = channels.map(index => this.state.eegData.channelLabels[index]);
-        EEGExport.exportBandPowerCSV(labels, results.bandPowers);
+        EEGExport.exportBandPowerCSV(labels, results.bandPowers, {
+            sampleRate: this.state.eegData.sampleRate,
+            scope: results.bandPowerScope
+        });
         this.showToast('Band-power CSV download started', 'success');
     },
 
@@ -1878,7 +1884,17 @@ const App = {
             const labelsMatch = Array.isArray(recording.channelLabels)
                 && recording.channelLabels.length === current.channelLabels.length
                 && recording.channelLabels.every((label, index) => label === current.channelLabels[index]);
-            if (!labelsMatch || Number(recording.sampleRate) !== Number(current.sampleRate)) {
+            // the file did not state a rate, so the rate the user set in the saved session wins
+            if (labelsMatch && current.metadata?.sampleRateAssumed && Number(recording.sampleRate) > 0
+                && Number(recording.sampleRate) !== Number(current.sampleRate)) {
+                this.setRecordingSampleRate(Number(recording.sampleRate), { silent: true });
+            }
+            const savedRate = Number(recording.sampleRate);
+            // sessions saved before fractional EDF/BDF rates were kept stored the rounded rate
+            const rateMatches = Math.abs(savedRate - current.sampleRate) <= 1e-6 * current.sampleRate
+                || (!current.metadata?.sampleRateAssumed && Number.isInteger(savedRate)
+                    && savedRate === Math.round(current.sampleRate));
+            if (!labelsMatch || !rateMatches) {
                 throw new Error('The channel labels or sampling rate do not match the open recording.');
             }
             if ((recording.filename && recording.filename !== current.filename)
@@ -1980,6 +1996,14 @@ const App = {
             await this.completeImport();
 
             this.showToast(`Opened ${eegData.channelLabels.length} ${eegData.channelLabels.length === 1 ? 'channel' : 'channels'} from ${file.name}`, 'success');
+            if (eegData.metadata?.sampleRateAssumed) {
+                this.showToast(`${file.name} does not state its sampling rate, so ${eegData.sampleRate} Hz is assumed. Enter the real rate under Recording in the sidebar: every time and frequency result depends on it.`, 'error');
+            }
+            const skipped = eegData.metadata?.skippedChannels || [];
+            if (skipped.length) {
+                const names = skipped.slice(0, 4).map(s => `${s.label} (${Math.round(s.sampleRate)} Hz)`).join(', ');
+                this.showToast(`Left out ${skipped.length} ${skipped.length === 1 ? 'channel' : 'channels'} recorded at a different rate from the ${EEGParsers.formatRate(eegData.sampleRate)} Hz EEG: ${names}${skipped.length > 4 ? ', …' : ''}`, 'info');
+            }
         } catch (err) {
             this.abortImport();
             this.showToast(`${file.name} could not be opened: ${err.message}`, 'error');
@@ -2019,6 +2043,62 @@ const App = {
 
 
 
+    // Files without a stated sampling rate open at an assumed rate. Every time and frequency
+    // value depends on it, so show it as assumed and let the user enter the real rate.
+    renderSampleRateInfo() {
+        const data = this.state.eegData;
+        const cell = document.getElementById('info-srate');
+        cell.replaceChildren();
+        if (!data.metadata?.sampleRateAssumed) {
+            cell.textContent = `${EEGParsers.formatRate(data.sampleRate)} Hz`;
+            return;
+        }
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.min = '1';
+        input.max = '100000';
+        input.step = 'any';
+        input.value = String(data.sampleRate);
+        input.className = 'info-srate-input';
+        input.setAttribute('aria-label', 'Sampling rate in hertz. Not stated in the file.');
+        input.title = 'This file does not state its sampling rate. Enter the real rate; every time and frequency value depends on it.';
+        input.addEventListener('change', () => {
+            const value = Number(input.value);
+            if (!(value >= 1 && value <= 100000)) {
+                input.value = String(data.sampleRate);
+                this.showToast('Enter a sampling rate between 1 and 100,000 Hz.', 'error');
+                return;
+            }
+            this.setRecordingSampleRate(value);
+        });
+        const unit = document.createElement('span');
+        unit.className = 'info-srate-note';
+        unit.textContent = 'Hz · assumed';
+        cell.append(input, unit);
+    },
+
+    setRecordingSampleRate(sampleRate, { silent = false } = {}) {
+        const data = this.state.eegData;
+        if (!data || !(sampleRate > 0) || sampleRate === data.sampleRate) return;
+        // keep annotations on the same samples
+        const scale = data.sampleRate / sampleRate;
+        const annotations = this.state.annotations.map(annotation => ({
+            ...annotation,
+            onset: annotation.onset * scale,
+            duration: annotation.duration * scale
+        }));
+        data.sampleRate = sampleRate;
+        data.duration = data.numSamples / sampleRate;
+        this.state.filteredData = null;
+        this.state.activeFilter = null;
+        this.state.analysisResults = {};
+        this.state.timeOffset = 0;
+        this.initializeDashboard();
+        this.state.annotations = annotations;
+        this.renderAnnotations();
+        if (!silent) this.showToast(`Sampling rate set to ${sampleRate} Hz. Earlier results were cleared because they depended on the old rate.`, 'success');
+    },
+
     initializeDashboard() {
         const data = this.state.eegData;
         this.state.isLoaded = true;
@@ -2051,7 +2131,7 @@ const App = {
         document.getElementById('workspace-status').classList.add('visible');
 
         document.getElementById('info-channels').textContent = data.channelLabels.length;
-        document.getElementById('info-srate').textContent = data.sampleRate + ' Hz';
+        this.renderSampleRateInfo();
         document.getElementById('info-duration').textContent = data.duration.toFixed(1) + ' s';
         document.getElementById('info-samples').textContent = data.numSamples.toLocaleString();
         document.getElementById('info-format').textContent = data.format;
@@ -2395,15 +2475,18 @@ const App = {
             displayData = this.state.filteredData;
         }
 
+        let bipolarMatched = true;
         if (montage === 'average') {
-            displayData = EEGAnalysis.averageReference(displayData);
+            displayData = EEGAnalysis.averageReference(displayData, displayLabels);
         } else if (montage === 'bipolar') {
             const bipolar = EEGAnalysis.bipolarMontage(displayData, displayLabels);
             displayData = bipolar.channelData;
             displayLabels = bipolar.channelLabels;
+            bipolarMatched = bipolar.matched;
         }
+        this.state.bipolarUnavailable = montage === 'bipolar' && !bipolarMatched;
 
-        const displayChannels = montage === 'bipolar'
+        const displayChannels = montage === 'bipolar' && bipolarMatched
             ? Array.from({ length: displayData.length }, (_, i) => i)
             : this.state.selectedChannels;
         this.state.viewerDisplay = {
@@ -2635,7 +2718,7 @@ const App = {
 
         for (const chIdx of channels) {
             const result = method === 'welch'
-                ? EEGAnalysis.welchPSD(data[chIdx], sampleRate, 256, 0.5, windowType)
+                ? EEGAnalysis.welchPSD(data[chIdx], sampleRate, null, 0.5, windowType)
                 : EEGAnalysis.directPSD(data[chIdx], sampleRate, windowType);
 
             if (!freqs) freqs = result.freqs;
@@ -3053,7 +3136,9 @@ const App = {
         if (!this.state.eegData) return;
 
         const chIdx = parseInt(document.getElementById('timefreq-channel').value);
-        const windowSize = parseInt(document.getElementById('timefreq-winsize').value);
+        // window is chosen in seconds so frequency resolution does not depend on the sampling rate
+        const windowSeconds = parseFloat(document.getElementById('timefreq-winsize').value) || 1;
+        const windowSize = Math.max(16, Math.round(windowSeconds * this.state.eegData.sampleRate));
         const maxFreq = parseInt(document.getElementById('timefreq-max-freq').value);
         const colormap = document.getElementById('timefreq-colormap').value;
 
@@ -3062,25 +3147,15 @@ const App = {
 
         const result = EEGAnalysis.computeSpectrogram(data[chIdx], sampleRate, windowSize, 0.75, maxFreq);
 
-        EEGVisualization.drawSpectrogram(
+        const range = EEGVisualization.drawSpectrogram(
             document.getElementById('spectrogram-canvas'),
             result,
             { colormap }
-        );
-
-        let minVal = Infinity, maxVal = -Infinity;
-        for (const frame of result.spectrogram) {
-            for (const v of frame) {
-                if (isFinite(v)) {
-                    if (v < minVal) minVal = v;
-                    if (v > maxVal) maxVal = v;
-                }
-            }
-        }
+        ) || EEGVisualization.spectrogramRange(result.spectrogram);
 
         EEGVisualization.drawColorbar(
             document.getElementById('spectrogram-colorbar'),
-            minVal, maxVal, colormap
+            range.min, range.max, colormap
         );
 
         this.recordCompletedAnalysis();
@@ -3103,20 +3178,18 @@ const App = {
             const stats = EEGAnalysis.computeStatistics(data[i]);
             statsArray.push(stats);
 
+            // labels come from the file, so they are set as text, never parsed as HTML
             const row = document.createElement('tr');
-            row.innerHTML = `
-                <td>${labels[i]}</td>
-                <td>${stats.mean.toFixed(3)}</td>
-                <td>${stats.std.toFixed(3)}</td>
-                <td>${stats.variance.toFixed(3)}</td>
-                <td>${stats.rms.toFixed(3)}</td>
-                <td>${stats.min.toFixed(3)}</td>
-                <td>${stats.max.toFixed(3)}</td>
-                <td>${stats.peakToPeak.toFixed(3)}</td>
-                <td>${stats.skewness.toFixed(3)}</td>
-                <td>${stats.kurtosis.toFixed(3)}</td>
-                <td>${stats.zeroCrossings}</td>
-            `;
+            const cells = [
+                labels[i],
+                ...['mean', 'std', 'variance', 'rms', 'min', 'max', 'peakToPeak', 'skewness', 'kurtosis'].map(key => stats[key].toFixed(3)),
+                String(stats.zeroCrossings)
+            ];
+            for (const value of cells) {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                row.appendChild(cell);
+            }
             tbody.appendChild(row);
         }
 
@@ -3154,7 +3227,7 @@ const App = {
             label,
             startTime: this.state.timeOffset,
             endTime: Math.min(this.state.eegData.duration, this.state.timeOffset + this.state.timeWindow),
-            ...EEGAnalysis.computeSignalQuality(data[index].subarray(start, end))
+            ...EEGAnalysis.computeSignalQuality(data[index].subarray(start, end), sampleRate)
         }));
         this.state.analysisResults.quality = results;
 
@@ -3198,10 +3271,15 @@ const App = {
 
         const values = [];
 
+        // channels marked bad are left off the map rather than smeared into their neighbours
+        const bad = new Set(this.state.badChannels);
         for (let i = 0; i < labels.length; i++) {
-            if (metric === 'rms') {
+            if (bad.has(i) || EEGAnalysis.standardElectrodeName(labels[i]) === null) {
+                values.push(NaN);
+            } else if (metric === 'rms') {
+                // RMS about the channel mean, so an amplifier DC offset is not mapped as amplitude
                 const stats = EEGAnalysis.computeStatistics(data[i]);
-                values.push(stats.rms);
+                values.push(stats.std);
             } else {
                 const psd = EEGAnalysis.welchPSD(data[i], sampleRate);
                 const bands = EEGAnalysis.computeBandPowers(psd.freqs, psd.psd);
@@ -3217,18 +3295,25 @@ const App = {
             }
         }
 
-        EEGVisualization.drawTopoMap(
+        const map = EEGVisualization.drawTopoMap(
             document.getElementById('topo-canvas'),
             labels,
             values
         );
 
-        let minVal = Math.min(...values);
-        let maxVal = Math.max(...values);
+        if (!map || map.plotted < 3) {
+            const colorbar = document.getElementById('topo-colorbar');
+            colorbar.getContext('2d').clearRect(0, 0, colorbar.width, colorbar.height);
+            this.showToast('A scalp map needs at least three good channels with standard 10–20 names such as Fp1, C3 or O2. Bipolar channels and channels marked bad are not mapped.', 'error');
+            return;
+        }
+
+        // Use the range of the plotted electrodes so the colorbar matches the map colours.
         EEGVisualization.drawTopoColorbar(
             document.getElementById('topo-colorbar'),
-            minVal,
-            maxVal
+            map.min,
+            map.max,
+            metric === 'rms' ? 'µV' : 'µV²'
         );
 
         this.recordCompletedAnalysis();

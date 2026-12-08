@@ -81,8 +81,7 @@ const EEGVisualization = {
         const samplesInView = Math.floor(timeWindow * sampleRate);
         const endSample = Math.min(startSample + samplesInView, channelData[0].length);
 
-        const maxPoints = plotWidth * 2;
-        const decimation = Math.max(1, Math.floor((endSample - startSample) / maxPoints));
+        const samplesPerPixel = samplesInView / Math.max(1, plotWidth);
 
         if (gridMode !== 'off') {
             ctx.strokeStyle = gridMode === 'fine' ? '#E8EEF5' : '#F0F3F7';
@@ -144,20 +143,14 @@ const EEGVisualization = {
             ctx.setLineDash(isBad ? [4, 3] : []);
             ctx.beginPath();
 
-            let first = true;
-            for (let s = startSample; s < endSample; s += decimation) {
-                const x = leftMargin + ((s - startSample) / samplesInView) * plotWidth;
-                const polarity = invertPolarity ? -1 : 1;
-                const y = centerY - (data[s] * polarity * amplitudeScale * channelHeight * 0.003);
-                const clampedY = Math.max(topMargin + ch * channelHeight + 2, Math.min(topMargin + (ch + 1) * channelHeight - 2, y));
-
-                if (first) {
-                    ctx.moveTo(x, clampedY);
-                    first = false;
-                } else {
-                    ctx.lineTo(x, clampedY);
-                }
-            }
+            // centre on the visible-window mean so DC offsets do not pin the trace to the clamp
+            const offset = this._windowMean(data, startSample, endSample);
+            const gain = (invertPolarity ? -1 : 1) * amplitudeScale * channelHeight * 0.003;
+            const laneTop = topMargin + ch * channelHeight + 2;
+            const laneBottom = topMargin + (ch + 1) * channelHeight - 2;
+            this._traceMinMax(ctx, data, startSample, endSample, samplesPerPixel,
+                s => leftMargin + ((s - startSample) / samplesInView) * plotWidth,
+                v => Math.max(laneTop, Math.min(laneBottom, centerY - (v - offset) * gain)));
             ctx.stroke();
             ctx.setLineDash([]);
         }
@@ -178,7 +171,7 @@ const EEGVisualization = {
         ctx.fillStyle = '#687A8F';
         ctx.font = '9px Inter, sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillText(scaleBarAmplitude.toFixed(0) + ' µV', width - rightMargin + 8, topMargin + 10 + scaleBarHeight / 2 + 3);
+        ctx.fillText(this._formatAmplitude(scaleBarAmplitude), width - rightMargin + 8, topMargin + 10 + scaleBarHeight / 2 + 3);
 
         this._updateChannelLabels(channels, channelLabels, channelHeight, topMargin);
     },
@@ -409,14 +402,23 @@ const EEGVisualization = {
         const startSample = Math.floor(timeOffset * sampleRate);
         const endSample = Math.min(originalData.length, Math.floor((timeOffset + timeWindow) * sampleRate));
         const showSamples = endSample - startSample;
-        const decimation = Math.max(1, Math.floor(showSamples / (plotW * 2)));
+        const samplesPerPixel = showSamples / Math.max(1, plotW);
+        // each trace is centred on its own window mean, as in the signal viewer
+        const originalMean = this._windowMean(originalData, startSample, endSample);
+        const filteredMean = this._windowMean(filteredData, startSample, endSample);
 
         let maxAmp = 0;
         for (let i = startSample; i < endSample; i++) {
-            maxAmp = Math.max(maxAmp, Math.abs(originalData[i]), Math.abs(filteredData[i]));
+            const a = Math.abs(originalData[i] - originalMean);
+            const b = Math.abs(filteredData[i] - filteredMean);
+            if (a > maxAmp) maxAmp = a;
+            if (b > maxAmp) maxAmp = b;
         }
         maxAmp = maxAmp || 1;
         maxAmp = maxAmp / ampScale;
+        const xOf = s => margin.left + ((s - startSample) / showSamples) * plotW;
+        const yOf = (v, mean) => Math.max(margin.top, Math.min(margin.top + plotH,
+            margin.top + halfH - ((v - mean) / maxAmp) * halfH * 0.8));
 
         ctx.fillStyle = '#64748B';
         ctx.font = '11px Inter, sans-serif';
@@ -436,25 +438,15 @@ const EEGVisualization = {
         ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        let first = true;
-        for (let s = startSample; s < endSample; s += decimation) {
-            const x = margin.left + ((s - startSample) / showSamples) * plotW;
-            const y = margin.top + halfH - (originalData[s] / maxAmp) * halfH * 0.8;
-            if (first) { ctx.moveTo(x, y); first = false; }
-            else ctx.lineTo(x, y);
-        }
+        this._traceMinMax(ctx, originalData, startSample, endSample, samplesPerPixel,
+            xOf, v => yOf(v, originalMean));
         ctx.stroke();
 
         ctx.strokeStyle = '#315AEF';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        first = true;
-        for (let s = startSample; s < endSample; s += decimation) {
-            const x = margin.left + ((s - startSample) / showSamples) * plotW;
-            const y = margin.top + halfH - (filteredData[s] / maxAmp) * halfH * 0.8;
-            if (first) { ctx.moveTo(x, y); first = false; }
-            else ctx.lineTo(x, y);
-        }
+        this._traceMinMax(ctx, filteredData, startSample, endSample, samplesPerPixel,
+            xOf, v => yOf(v, filteredMean));
         ctx.stroke();
 
         ctx.strokeStyle = '#E2E8F0';
@@ -488,10 +480,62 @@ const EEGVisualization = {
             ctx.fillText(labelText, x, height - margin.bottom + 16);
         }
 
+        // ±maxAmp sits at 80% of the half height, where the traces put it
+        const ampText = this._formatAmplitude(maxAmp);
         ctx.textAlign = 'right';
-        ctx.fillText('+' + maxAmp.toFixed(0), margin.left - 6, margin.top + 12);
+        ctx.fillText('+' + ampText, margin.left - 6, margin.top + halfH * 0.2 + 4);
         ctx.fillText('0', margin.left - 6, margin.top + halfH + 4);
-        ctx.fillText('-' + maxAmp.toFixed(0), margin.left - 6, height - margin.bottom - 2);
+        ctx.fillText('-' + ampText, margin.left - 6, margin.top + halfH * 1.8 + 4);
+    },
+
+    _windowMean(data, start, end) {
+        let sum = 0;
+        let count = 0;
+        for (let i = start; i < end; i++) {
+            const v = data[i];
+            if (Number.isFinite(v)) { sum += v; count++; }
+        }
+        return count ? sum / count : 0;
+    },
+
+    // add a trace to the current path, keeping each pixel column's min and max so
+    // spikes narrower than a column are never dropped
+    _traceMinMax(ctx, data, start, end, samplesPerPixel, xOf, yOf) {
+        if (end <= start) return;
+        if (!(samplesPerPixel > 2)) {
+            ctx.moveTo(xOf(start), yOf(data[start]));
+            for (let s = start + 1; s < end; s++) ctx.lineTo(xOf(s), yOf(data[s]));
+            return;
+        }
+        let first = true;
+        let colStart = start;
+        for (let column = 1; colStart < end; column++) {
+            const colEnd = Math.min(end, start + Math.round(column * samplesPerPixel));
+            if (colEnd <= colStart) continue;
+            let minS = colStart;
+            let maxS = colStart;
+            for (let s = colStart + 1; s < colEnd; s++) {
+                const v = data[s];
+                if (v < data[minS]) minS = s;
+                if (v > data[maxS]) maxS = s;
+            }
+            const a = Math.min(minS, maxS);
+            const b = Math.max(minS, maxS);
+            if (first) {
+                ctx.moveTo(xOf(a), yOf(data[a]));
+                first = false;
+            } else {
+                ctx.lineTo(xOf(a), yOf(data[a]));
+            }
+            if (b !== a) ctx.lineTo(xOf(b), yOf(data[b]));
+            colStart = colEnd;
+        }
+    },
+
+    _formatAmplitude(value) {
+        const abs = Math.abs(value);
+        const digits = abs >= 100 ? 0 : abs >= 10 ? 1 : abs >= 1 ? 2 : 3;
+        return `${value.toFixed(digits)} µV`;
     },
 
     // draw freq response mag db
@@ -655,15 +699,7 @@ const EEGVisualization = {
             return;
         }
 
-        let minVal = Infinity, maxVal = -Infinity;
-        for (const frame of spectrogram) {
-            for (const val of frame) {
-                if (isFinite(val)) {
-                    if (val < minVal) minVal = val;
-                    if (val > maxVal) maxVal = val;
-                }
-            }
-        }
+        const { min: minVal, max: maxVal } = this.spectrogramRange(spectrogram);
 
         const numFrames = spectrogram.length;
         const numBins = spectrogram[0].length;
@@ -674,10 +710,11 @@ const EEGVisualization = {
         const offCtx = off.getContext('2d');
         const imgData = offCtx.createImageData(off.width, off.height);
 
+        // every frame and bin gets an equal-sized cell; the top row is the highest bin
         for (let y = 0; y < off.height; y++) {
-            const b = Math.min(numBins - 1, Math.max(0, Math.floor((1 - y / Math.max(1, off.height - 1)) * (numBins - 1))));
+            const b = Math.min(numBins - 1, Math.max(0, Math.floor((1 - (y + 0.5) / off.height) * numBins)));
             for (let x = 0; x < off.width; x++) {
-                const f = Math.min(numFrames - 1, Math.max(0, Math.floor((x / Math.max(1, off.width - 1)) * (numFrames - 1))));
+                const f = Math.min(numFrames - 1, Math.max(0, Math.floor(((x + 0.5) / off.width) * numFrames)));
                 const val = spectrogram[f][b];
                 const norm = isFinite(val) ? (val - minVal) / (maxVal - minVal + 1e-10) : 0;
                 const color = this._colormap(norm, colormap);
@@ -695,12 +732,22 @@ const EEGVisualization = {
         ctx.lineWidth = 1;
         ctx.strokeRect(margin.left, margin.top, plotW, plotH);
 
+        // cells are centred on their frame time and bin frequency, so the axes run edge to edge
+        const timeStep = spectrogramData.timeStep
+            ?? (times.length > 1 ? (times[times.length - 1] - times[0]) / (times.length - 1) : 0);
+        const freqStep = spectrogramData.freqStep
+            ?? (freqs.length > 1 ? (freqs[freqs.length - 1] - freqs[0]) / (freqs.length - 1) : 0);
+        const tStart = times[0] - timeStep / 2;
+        const tEnd = times[times.length - 1] + timeStep / 2;
+        const fStart = Math.max(0, freqs[0] - freqStep / 2);
+        const fEnd = freqs[freqs.length - 1] + freqStep / 2;
+
         ctx.fillStyle = '#64748B';
         ctx.font = '10px Inter, sans-serif';
         ctx.textAlign = 'center';
         const numTLabels = 6;
         for (let i = 0; i <= numTLabels; i++) {
-            const t = times[0] + (i / numTLabels) * (times[times.length - 1] - times[0]);
+            const t = tStart + (i / numTLabels) * (tEnd - tStart);
             const x = margin.left + (i / numTLabels) * plotW;
             const labelText = this._formatTime(t, 1);
             const textW = ctx.measureText(labelText).width;
@@ -711,10 +758,11 @@ const EEGVisualization = {
 
         ctx.textAlign = 'right';
         const numFreqLabels = 5;
+        const freqDigits = fEnd - fStart < 10 ? 1 : 0;
         for (let i = 0; i <= numFreqLabels; i++) {
-            const f = (i / numFreqLabels) * freqs[freqs.length - 1];
+            const f = fStart + (i / numFreqLabels) * (fEnd - fStart);
             const y = margin.top + plotH - (i / numFreqLabels) * plotH;
-            ctx.fillText(f.toFixed(0) + ' Hz', margin.left - 4, y + 3);
+            ctx.fillText(f.toFixed(freqDigits) + ' Hz', margin.left - 4, y + 3);
         }
 
         ctx.save();
@@ -723,6 +771,33 @@ const EEGVisualization = {
         ctx.textAlign = 'center';
         ctx.fillText('Frequency (Hz)', 0, 0);
         ctx.restore();
+        return { min: minVal, max: maxVal };
+    },
+
+    // Colour limits for a spectrogram in dB: the 1st to 99.5th percentile of the real values.
+    // Bins at the numerical floor (exactly flat stretches) are left out, so a single dropout
+    // or a single artifact cannot squeeze everything else into a few colours.
+    spectrogramRange(spectrogram) {
+        const values = [];
+        for (const frame of spectrogram || []) {
+            for (const v of frame) {
+                if (Number.isFinite(v) && v > -190) values.push(v);
+            }
+        }
+        if (!values.length) return { min: -200, max: -190 };
+        values.sort((a, b) => a - b);
+        const at = q => values[Math.min(values.length - 1, Math.max(0, Math.round(q * (values.length - 1))))];
+        let min = at(0.01);
+        let max = at(0.995);
+        if (!(max > min)) {
+            min = values[0];
+            max = values[values.length - 1];
+        }
+        if (!(max > min)) {
+            min -= 1;
+            max += 1;
+        }
+        return { min, max };
     },
 
     // draw colorbar spectrogram
@@ -754,9 +829,10 @@ const EEGVisualization = {
         ctx.fillStyle = '#64748B';
         ctx.font = '9px Inter, sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillText(maxVal.toFixed(0), barX + barW + 3, barY + 8);
-        ctx.fillText(((maxVal + minVal) / 2).toFixed(0), barX + barW + 3, barY + barH / 2 + 3);
-        ctx.fillText(minVal.toFixed(0), barX + barW + 3, barY + barH);
+        const digits = maxVal - minVal < 5 ? 1 : 0;
+        ctx.fillText(maxVal.toFixed(digits), barX + barW + 3, barY + 8);
+        ctx.fillText(((maxVal + minVal) / 2).toFixed(digits), barX + barW + 3, barY + barH / 2 + 3);
+        ctx.fillText(minVal.toFixed(digits), barX + barW + 3, barY + barH);
         ctx.fillText('dB', barX + barW + 3, barY - 6);
     },
 
@@ -776,29 +852,17 @@ const EEGVisualization = {
         const cy = size / 2;
         const headRadius = size * 0.38;
 
-        const electrodePositions = {
-            'FP1': [-0.31, -0.95], 'FPZ': [0, -0.95], 'FP2': [0.31, -0.95],
-            'F7': [-0.81, -0.59], 'F3': [-0.39, -0.59], 'FZ': [0, -0.59],
-            'F4': [0.39, -0.59], 'F8': [0.81, -0.59],
-            'T3': [-1, 0], 'T7': [-1, 0], 'C3': [-0.5, 0], 'CZ': [0, 0],
-            'C4': [0.5, 0], 'T4': [1, 0], 'T8': [1, 0],
-            'T5': [-0.81, 0.59], 'P7': [-0.81, 0.59],
-            'P3': [-0.39, 0.59], 'PZ': [0, 0.59],
-            'P4': [0.39, 0.59], 'T6': [0.81, 0.59], 'P8': [0.81, 0.59],
-            'O1': [-0.31, 0.95], 'OZ': [0, 0.95], 'O2': [0.31, 0.95],
-            'AF3': [-0.35, -0.77], 'AF4': [0.35, -0.77],
-            'FC1': [-0.25, -0.3], 'FC2': [0.25, -0.3],
-            'FC5': [-0.66, -0.3], 'FC6': [0.66, -0.3],
-            'CP1': [-0.25, 0.3], 'CP2': [0.25, 0.3],
-            'CP5': [-0.66, 0.3], 'CP6': [0.66, 0.3],
-            'PO3': [-0.25, 0.77], 'PO4': [0.25, 0.77]
-        };
+        const electrodePositions = EEGAnalysis.electrodePositions2D();
 
         const electrodes = [];
+        const placed = new Set();
         for (let i = 0; i < channelLabels.length; i++) {
-            const label = channelLabels[i].toUpperCase().replace(/[\s-]/g, '');
-            const pos = electrodePositions[label];
-            if (pos) {
+            const name = EEGAnalysis.standardElectrodeName(channelLabels[i]);
+            const pos = name ? electrodePositions[name] : null;
+            // T3/T7 etc. share a position; plot the first channel found for each site
+            const key = pos ? pos.join(',') : null;
+            if (pos && Number.isFinite(values[i]) && !placed.has(key)) {
+                placed.add(key);
                 electrodes.push({
                     x: cx + pos[0] * headRadius,
                     y: cy + pos[1] * headRadius,
@@ -808,17 +872,18 @@ const EEGVisualization = {
             }
         }
 
-        if (electrodes.length === 0) {
-            for (let i = 0; i < channelLabels.length; i++) {
-                const angle = (i / channelLabels.length) * 2 * Math.PI - Math.PI / 2;
-                const r = headRadius * 0.7;
-                electrodes.push({
-                    x: cx + r * Math.cos(angle),
-                    y: cy + r * Math.sin(angle),
-                    value: values[i],
-                    label: channelLabels[i]
-                });
-            }
+        // A scalp map needs real electrode positions. Spreading unrecognised or bipolar
+        // channels around a ring would look like a topography without being one.
+        if (electrodes.length < 3) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, size, size);
+            ctx.fillStyle = '#64748B';
+            ctx.font = '14px Inter, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Not enough channels with standard 10–20 names', cx, cy - 10);
+            ctx.font = '12px Inter, sans-serif';
+            ctx.fillText('Bipolar (e.g. FP1-F7) or unlabeled channels cannot be placed on the scalp.', cx, cy + 14);
+            return { plotted: electrodes.length, min: NaN, max: NaN };
         }
 
         let minVal = Infinity, maxVal = -Infinity;
@@ -889,10 +954,12 @@ const EEGVisualization = {
             ctx.textAlign = 'center';
             ctx.fillText(e.label, e.x, e.y - 8);
         }
+
+        return { plotted: electrodes.length, min: minVal, max: maxVal };
     },
 
     // draw topo colorbar
-    drawTopoColorbar(canvas, minVal, maxVal) {
+    drawTopoColorbar(canvas, minVal, maxVal, unit = '') {
         const ctx = canvas.getContext('2d');
         const dpr = window.devicePixelRatio || 1;
 
@@ -920,9 +987,22 @@ const EEGVisualization = {
         ctx.fillStyle = '#64748B';
         ctx.font = '9px Inter, sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillText(maxVal.toFixed(1), barX + barW + 3, barY + 8);
-        ctx.fillText(((maxVal + minVal) / 2).toFixed(1), barX + barW + 3, barY + barH / 2 + 3);
-        ctx.fillText(minVal.toFixed(1), barX + barW + 3, barY + barH);
+        const format = value => this._formatCompact(value, maxVal - minVal);
+        ctx.fillText(format(maxVal), barX + barW + 3, barY + 8);
+        ctx.fillText(format((maxVal + minVal) / 2), barX + barW + 3, barY + barH / 2 + 3);
+        ctx.fillText(format(minVal), barX + barW + 3, barY + barH);
+        if (unit) ctx.fillText(unit, barX, barY - 6);
+    },
+
+    // short colorbar tick text: enough digits to tell the ticks apart, k/M for large values
+    _formatCompact(value, span = Math.abs(value)) {
+        if (!Number.isFinite(value)) return '';
+        const abs = Math.abs(value);
+        if (abs >= 1e6) return `${(value / 1e6).toPrecision(3)}M`;
+        if (abs >= 1e4) return `${(value / 1e3).toPrecision(3)}k`;
+        const step = Math.abs(span) / 2;
+        const digits = step > 0 ? Math.max(0, Math.min(4, Math.ceil(-Math.log10(step)) + 1)) : 2;
+        return value.toFixed(digits);
     },
 
     // ========== Color Maps ==========
@@ -1020,7 +1100,11 @@ const EEGVisualization = {
 
         const datasets = psdDatasets.map((ds, i) => ({
             label: ds.label,
-            data: Array.from(ds.psd).map((v, idx) => ({ x: freqs[idx], y: options.logScale ? 10 * Math.log10(v + 1e-20) : v })),
+            // The 0 Hz bin is ~0 once each segment's mean is removed; on a dB axis it would sit
+            // near -200 dB and flatten the rest of the spectrum, so it is not plotted.
+            data: Array.from(ds.psd)
+                .map((v, idx) => ({ x: freqs[idx], y: options.logScale ? 10 * Math.log10(v + 1e-20) : v }))
+                .filter(point => point.x > 0),
             borderColor: this.channelColors[i % this.channelColors.length],
             borderWidth: 1.5,
             pointRadius: 0,

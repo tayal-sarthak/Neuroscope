@@ -517,18 +517,24 @@ Object.assign(App, {
 
         const detector = EEGHFO.detectorDefinition(hfo.detector);
         let band = this.readHFOBand();
-        const bandError = this.validateHFOBand(band);
-        const assessment = EEGHFO.assessSampling(data.sampleRate, band.key === 'custom' ? null : band.key);
+        // A detector with its own band ignores the band setting, so neither the setting's
+        // validation nor its sampling assessment applies; it is only band-limited when its own
+        // band is cut by the sampling rate. It is not a ripple band, so it gets the 'custom' key.
+        const bandError = detector.fixedBand ? null : this.validateHFOBand(band);
+        let assessment = detector.fixedBand ? { tone: 'info', limited: false, message: '' } : EEGHFO.assessSampling(data.sampleRate, band.key === 'custom' ? null : band.key);
         if (assessment.tone === 'blocked' || bandError) {
             this.showToast(bandError || assessment.message, 'error');
             return;
         }
-        const availability = EEGHFO.detectorAvailability(hfo.detector, data.sampleRate, band.key === 'ripple_fr' ? null : band);
+        const availability = EEGHFO.detectorAvailability(hfo.detector, data.sampleRate, band.key === 'ripple_fr' || detector.fixedBand ? null : band);
         if (!availability.available) {
             this.showToast(availability.reason, 'error');
             return;
         }
-        if (detector.fixedBand) band = { key: 'ripple', low: detector.fixedBand.low, high: Math.min(detector.fixedBand.high, EEGHFO.hardCeiling(data.sampleRate)) };
+        if (detector.fixedBand) {
+            band = { key: 'custom', low: detector.fixedBand.low, high: Math.min(detector.fixedBand.high, EEGHFO.hardCeiling(data.sampleRate)) };
+            assessment = { ...assessment, limited: band.high < detector.fixedBand.high };
+        }
         const scope = document.getElementById('hfo-channel-scope').value;
         const requested = scope === 'all'
             ? data.channelLabels.map((_, index) => index)
@@ -580,7 +586,8 @@ Object.assign(App, {
         const runBands = band.key === 'ripple_fr' ? EEGHFO.dualBands(data.sampleRate) : [band];
         const bandPlans = runBands.map(item => ({ band: item, plan: this.getHFOLinePlan(item) }));
         // fast ripples are shorter: the Zurich detector uses 10–100 ms for them (Fedele 2017)
-        const paramsFor = (item, base) => item.key === 'fast_ripple' && run.detector === 'zurich'
+        // applied per detector, so a Zurich member of a consensus run gets the same durations
+        const paramsFor = (item, base, detectorKey = run.detector) => item.key === 'fast_ripple' && detectorKey === 'zurich'
             ? { ...base, minDurationMs: Math.min(base.minDurationMs, 10), maxDurationMs: Math.min(base.maxDurationMs, 100) }
             : base;
         const run = {
@@ -644,7 +651,7 @@ Object.assign(App, {
                         bandLimited: runBands.length > 1 ? EEGHFO.assessSampling(data.sampleRate, runBand.key).limited : assessment.limited,
                         consensus: consensus && {
                             ...consensus,
-                            members: consensus.members.map(member => ({ ...member, params: paramsFor(runBand, member.params) }))
+                            members: consensus.members.map(member => ({ ...member, params: paramsFor(runBand, member.params, member.detector) }))
                         }
                     });
                     if (runBand === bandPlans[0].band) run.stats[channelIndex] = result.stats;
@@ -743,8 +750,11 @@ Object.assign(App, {
 
     renderHFOScreening(run, kept) {
         const totals = {};
+        // a ripple + fast ripple run keeps the fast-ripple screening alongside the ripple one
         for (const stats of Object.values(run.stats)) {
-            for (const [key, value] of Object.entries(stats.screening || {})) totals[key] = (totals[key] || 0) + value;
+            for (const screening of [stats.screening, stats.fastRipple?.screening]) {
+                for (const [key, value] of Object.entries(screening || {})) totals[key] = (totals[key] || 0) + value;
+            }
         }
         const names = {
             duration: 'duration',
@@ -956,7 +966,21 @@ Object.assign(App, {
         const raw = data.channelData[channelIndex].subarray(start, end);
         const valid = !this.validateHFOBand(band);
         const filtered = valid ? EEGHFO.bandpass(raw, sampleRate, band.low, band.high) : raw;
-        const background = this.state.hfo.run?.stats?.[channelIndex]?.filteredStd || EEGHFO.meanStd(filtered).std;
+        // "Above background" must use background in the mark's own band. The run's statistics
+        // apply only when the band matches one the run analysed; otherwise measure up to ±60 s here.
+        const run = this.state.hfo.run;
+        const runStats = run?.stats?.[channelIndex];
+        const sameBand = item => item && item.low === band.low && item.high === band.high;
+        let background = null;
+        if (runStats && sameBand(run.bands?.[0] || run.band)) background = runStats.filteredStd;
+        else if (runStats?.fastRipple && sameBand(run.bands?.[1])) background = runStats.fastRipple.filteredStd;
+        if (!(background > 0) && valid) {
+            const half = Math.round(60 * sampleRate);
+            const centre = Math.round((onset + offset) / 2 * sampleRate);
+            const context = data.channelData[channelIndex].subarray(Math.max(0, centre - half), Math.min(data.numSamples, centre + half));
+            background = EEGHFO.meanStd(EEGHFO.bandpass(context, sampleRate, band.low, band.high)).std;
+        }
+        if (!(background > 0)) background = EEGHFO.meanStd(filtered).std;
         const features = EEGHFO.describeEvent(raw, filtered,
             Math.floor(onset * sampleRate) - start,
             Math.ceil(offset * sampleRate) - start,
@@ -1008,7 +1032,17 @@ Object.assign(App, {
                 } else if (event.label === 'hfo') counts.marked++;
                 else if (event.label === 'artifact') counts.artifact++;
             }
-            const confirmed = counts.accepted + counts.marked;
+            // Overlapping confirmed events on one channel are one HFO: a ripple with a co-occurring
+            // fast ripple, or a hand mark drawn over an accepted candidate, must not count twice.
+            const confirmedEvents = own
+                .filter(event => (event.source === 'detector' && event.status === 'accepted') || (event.source === 'reviewer' && event.label === 'hfo'))
+                .sort((a, b) => a.onset - b.onset);
+            let confirmed = 0;
+            let lastOffset = -Infinity;
+            for (const event of confirmedEvents) {
+                if (event.onset >= lastOffset) confirmed++;
+                lastOffset = Math.max(lastOffset, event.offset);
+            }
             const interval = this.poissonInterval(confirmed);
             const stats = hfo.run?.stats?.[channelIndex];
             return {
@@ -1075,6 +1109,7 @@ Object.assign(App, {
                 event.offset = entry.previous.offset;
                 event.features = entry.previous.features;
                 hfo.selectedId = event.id;
+                this.sortHFOEvents();
             }
         } else if (entry.type === 'add') {
             const removed = new Set(entry.ids);
@@ -1795,12 +1830,21 @@ Object.assign(App, {
         const duplicates = (run.skippedDuplicates || []).map(item => `${labels[item.index]} (${item.inverted ? 'inverted ' : ''}duplicate of ${labels[item.of]})`);
         const bandName = run.band.key === 'fast_ripple' ? 'fast ripple' : run.band.key === 'ripple' ? 'ripple' : 'HFO';
         const reviewed = counts.accepted + counts.rejected;
+        // only hand marks labelled HFO are "further events"; artifact and uncertain marks are not
+        const handHfo = this.state.hfo.events.filter(event => event.source === 'reviewer' && event.label === 'hfo').length;
+        const handOther = counts.reviewer - handHfo;
         const reviewText = reviewed || counts.reviewer
-            ? `One reviewer inspected candidates in NeuroScope using band-passed and raw traces and a time–frequency map, accepting ${counts.accepted} and rejecting ${counts.rejected}${counts.pending ? `, with ${counts.pending} not yet reviewed` : ''}, and marked ${counts.reviewer} further ${counts.reviewer === 1 ? 'event' : 'events'} by hand.`
+            ? `One reviewer inspected candidates in NeuroScope using band-passed and raw traces and a time–frequency map, accepting ${counts.accepted} and rejecting ${counts.rejected}${counts.pending ? `, with ${counts.pending} not yet reviewed` : ''}, and marked ${handHfo} further ${handHfo === 1 ? 'HFO' : 'HFOs'} by hand${handOther ? ` (plus ${handOther} artifact or uncertain ${handOther === 1 ? 'mark' : 'marks'})` : ''}.`
             : 'The candidates have not yet been reviewed.';
+        // a ripple + fast ripple run filters each band on its own, and Zurich uses shorter fast-ripple durations
+        const runBands = run.bands?.length ? run.bands : [run.band];
+        const zurichInRun = run.detector === 'zurich' || run.consensus?.members?.some(member => member.detector === 'zurich');
+        const bandText = runBands.length > 1
+            ? `Ripples (${runBands[0].low}–${runBands[0].high} Hz) and fast ripples (${runBands[1].low}–${runBands[1].high} Hz) were band-passed and detected separately, each with a 4th-order zero-phase Butterworth filter${run.bandLimited ? `; because of the sampling rate the fast-ripple band was truncated, so those events are reported as band-limited fast activity` : ''}${zurichInRun ? '; for fast ripples the Zurich detector used event durations of 10–100 ms (Fedele et al. 2017)' : ''}; ${lineText}.`
+            : `Signals were band-passed at ${run.band.low}–${run.band.high} Hz with a 4th-order zero-phase Butterworth filter${run.bandLimited ? `; because of the sampling rate the ${bandName} band was truncated, so events are reported as band-limited fast activity rather than ${bandName}s` : ''}; ${lineText}.`;
         const sentences = [
             `HFO candidates were detected in NeuroScope on ${run.channels.length} channels of ${data.filename} (${data.sampleRate} Hz sampling; channels analysed as recorded, ${run.electrodes} electrodes; ${minutes.toFixed(1)} min per channel; ${this.hfoStateLabels[run.recordingState || 'unknown']}).`,
-            `Signals were band-passed at ${run.band.low}–${run.band.high} Hz with a 4th-order zero-phase Butterworth filter${run.bandLimited ? `; because of the sampling rate the ${bandName} band was truncated, so events are reported as band-limited fast activity rather than ${bandName}s` : ''}; ${lineText}.`,
+            bandText,
             `Detection used ${detector.label}${memberText}.`,
             duplicates.length ? `Duplicate channels were analysed once (${duplicates.join(', ')}).` : '',
             `The detector proposed ${counts.all - counts.reviewer} candidates.`,
@@ -2182,7 +2226,7 @@ Object.assign(App, {
         }));
         const minutes = this.state.eegData.duration / 60;
         const skipped = (hfo.run?.skippedDuplicates || []).map(item => `${this.state.eegData.channelLabels[item.index]} repeats ${this.state.eegData.channelLabels[item.of]}${item.inverted ? ' (inverted)' : ''}`);
-        document.getElementById('hfo-channel-caption').textContent = `${skipped.length ? `Not listed: ${skipped.join('; ')}, so it was not analysed twice. ` : ''}Rates use the full ${minutes.toFixed(1)} min analysed on each channel. Confirmed = accepted candidates plus hand-marked HFOs, with a 95% Poisson interval. Rates depend on the detector, band, sampling rate, montage, and sleep or wake state; compare channels within one run, not across recordings.${hfo.run?.bandLimited ? ' This run is band-limited: do not compare these rates with published ripple rates.' : ''}`;
+        document.getElementById('hfo-channel-caption').textContent = `${skipped.length ? `Not listed: ${skipped.join('; ')}, so it was not analysed twice. ` : ''}Rates use the full ${minutes.toFixed(1)} min analysed on each channel. Confirmed = accepted candidates plus hand-marked HFOs, with overlapping events on a channel (a ripple with a fast ripple, or a hand mark over an accepted candidate) counted once, and a 95% Poisson interval. Rates depend on the detector, band, sampling rate, montage, and sleep or wake state; compare channels within one run, not across recordings.${hfo.run?.bandLimited ? ' This run is band-limited: do not compare these rates with published ripple rates.' : ''}`;
     },
 
     // ---------- agreement between two sets of markings ----------
@@ -2222,7 +2266,7 @@ Object.assign(App, {
         }
         document.getElementById('hfo-compare-rule').value = compare.rule;
         document.getElementById('hfo-import-note').textContent = hfo.imported
-            ? `${hfo.imported.name}: ${hfo.imported.events.length} events on matching channels${hfo.imported.skipped ? `, ${hfo.imported.skipped} ${hfo.imported.skipped === 1 ? 'row' : 'rows'} skipped (unknown channel or time)` : ''}.`
+            ? `${hfo.imported.name}: ${hfo.imported.events.length} events on matching channels${hfo.imported.skipped ? `, ${hfo.imported.skipped} ${hfo.imported.skipped === 1 ? 'row' : 'rows'} skipped (unknown channel or time)` : ''}${hfo.imported.excluded ? `, ${hfo.imported.excluded} artifact, uncertain, or other non-HFO ${hfo.imported.excluded === 1 ? 'row' : 'rows'} left out` : ''}.`
             : 'Import a NeuroScope HFO CSV, a BIDS events TSV, or any CSV with channel, onset, and offset or duration columns to compare another reviewer or tool.';
         const reference = sets.find(set => set.key === compare.reference);
         const comparison = sets.find(set => set.key === compare.comparison);
@@ -2234,8 +2278,16 @@ Object.assign(App, {
             document.getElementById('hfo-agreement-context').textContent = 'Choose two different sets to compare.';
             return;
         }
-        const channels = Array.from(new Set([...(hfo.run?.channels || []), ...reference.events.map(event => event.channelIndex), ...comparison.events.map(event => event.channelIndex)]));
-        const result = EEGHFO.compareMarkings(reference.events, comparison.events, { rule: compare.rule, duration: data.duration, channels });
+        // Against your own review, candidates you have not decided on yet are not disagreements;
+        // counting them would report 10% precision after accepting the only 10 you looked at.
+        const reviewVsDetector = [reference.key, comparison.key].includes('review')
+            && [reference.key, comparison.key].some(key => key === 'detector' || key.startsWith('member:'));
+        const isPending = event => event.source === 'detector' && event.status === 'pending';
+        const pendingLeftOut = reviewVsDetector ? new Set([...reference.events, ...comparison.events].filter(isPending).map(event => event.id)).size : 0;
+        const referenceEvents = reviewVsDetector ? reference.events.filter(event => !isPending(event)) : reference.events;
+        const comparisonEvents = reviewVsDetector ? comparison.events.filter(event => !isPending(event)) : comparison.events;
+        const channels = Array.from(new Set([...(hfo.run?.channels || []), ...referenceEvents.map(event => event.channelIndex), ...comparisonEvents.map(event => event.channelIndex)]));
+        const result = EEGHFO.compareMarkings(referenceEvents, comparisonEvents, { rule: compare.rule, duration: data.duration, channels });
         hfo.lastAgreement = { reference: reference.key, comparison: comparison.key, tp: result.tp, fn: result.fn, fp: result.fp, f1: result.f1 };
         const percent = value => value === null ? '—' : `${(value * 100).toFixed(0)}%`;
         const interval = range => range.low === null ? '' : ` (${(range.low * 100).toFixed(0)}–${(range.high * 100).toFixed(0)}%)`;
@@ -2273,7 +2325,10 @@ Object.assign(App, {
             }
             return tr;
         }));
-        document.getElementById('hfo-agreement-context').textContent = 'For context, experts agree only modestly on single HFOs: mean pairwise kappa was 0.40 among six raters (Spring et al. 2017) and 0.32 in a follow-up, which estimated that 17 independent raters are needed to reach 0.8 (Spring et al. 2018). Agreement on channel rates is much higher (ICC up to 0.99; Nariai et al. 2018). Kappa depends on how "no event" time is counted, so F1 is the more comparable number.';
+        const pendingNote = pendingLeftOut
+            ? `${pendingLeftOut} ${pendingLeftOut === 1 ? 'candidate you have not reviewed was' : 'candidates you have not reviewed were'} left out, so these numbers cover reviewed candidates only. `
+            : '';
+        document.getElementById('hfo-agreement-context').textContent = pendingNote + 'For context, experts agree only modestly on single HFOs: mean pairwise kappa was 0.40 among six raters (Spring et al. 2017) and 0.32 in a follow-up, which estimated that 17 independent raters are needed to reach 0.8 (Spring et al. 2018). Agreement on channel rates is much higher (ICC up to 0.99; Nariai et al. 2018). Kappa depends on how "no event" time is counted, so F1 is the more comparable number.';
     },
 
     async importHFOMarkings(file) {
@@ -2293,34 +2348,55 @@ Object.assign(App, {
             const durationColumn = column('duration_s', 'duration');
             const durationMsColumn = column('duration_ms');
             const typeColumn = column('trial_type', 'type', 'label');
+            const eventTypeColumn = column('trial_type', 'type');
+            const labelColumn = column('label');
             const decisionColumn = column('decision', 'status');
             if (onsetColumn < 0) throw new Error('add an onset column');
             const normalise = label => String(label || '').trim().toUpperCase().replace(/\s+/g, '').replace(/^EEG/, '');
-            const lookup = new Map(data.channelLabels.map((label, index) => [normalise(label), index]));
+            // A repeated label maps to its first channel: that is the copy the detector analyses
+            // (later duplicates are skipped), so imported events land where detections are.
+            const lookup = new Map();
+            data.channelLabels.forEach((label, index) => {
+                if (!lookup.has(normalise(label))) lookup.set(normalise(label), index);
+            });
+            // blank or n/a cells are missing values, not 0 s
+            const cellNumber = cell => {
+                const text = String(cell ?? '').trim();
+                return text === '' || text.toLowerCase() === 'n/a' ? NaN : Number(text);
+            };
+            // only HFO markings are compared: artifact or uncertain marks and other annotation types are left out
+            const notHfo = /artifact|artefact|uncertain|blink|bad_electrode|clinical_event|observation|signal_quality|seizure/i;
             const events = [];
             let skipped = 0;
+            let excluded = 0;
             for (const row of rows.slice(1)) {
                 if (!row.length || row.every(cell => !String(cell).trim())) continue;
                 if (decisionColumn >= 0 && ['rejected', 'pending'].includes(String(row[decisionColumn]).trim().toLowerCase())) continue;
+                const markLabel = labelColumn >= 0 ? String(row[labelColumn] ?? '').trim().toLowerCase() : '';
+                const eventType = eventTypeColumn >= 0 ? String(row[eventTypeColumn] ?? '').trim() : '';
+                if (['artifact', 'uncertain'].includes(markLabel) || notHfo.test(eventType)) {
+                    excluded++;
+                    continue;
+                }
                 let channelName = channelColumn >= 0 ? row[channelColumn] : '';
                 // BIDS derivatives from the Zurich data encode the channel in the trial type, e.g. ripple_AHR3-4
                 if ((!channelName || channelName === 'n/a') && typeColumn >= 0) channelName = String(row[typeColumn]).replace(/^(ripple|fr|frandr|fast_ripple|hfo)_/i, '');
                 const channelIndex = lookup.get(normalise(channelName));
-                const onset = Number(row[onsetColumn]);
-                let offset = offsetColumn >= 0 ? Number(row[offsetColumn]) : NaN;
-                if (!Number.isFinite(offset) && durationColumn >= 0) offset = onset + Number(row[durationColumn]);
-                if (!Number.isFinite(offset) && durationMsColumn >= 0) offset = onset + Number(row[durationMsColumn]) / 1000;
+                const onset = cellNumber(row[onsetColumn]);
+                let offset = offsetColumn >= 0 ? cellNumber(row[offsetColumn]) : NaN;
+                if (!Number.isFinite(offset) && durationColumn >= 0) offset = onset + cellNumber(row[durationColumn]);
+                if (!Number.isFinite(offset) && durationMsColumn >= 0) offset = onset + cellNumber(row[durationMsColumn]) / 1000;
                 if (channelIndex === undefined || !Number.isFinite(onset) || !Number.isFinite(offset) || offset <= onset || onset < 0 || offset > data.duration + 1e-6) {
                     skipped++;
                     continue;
                 }
                 events.push({ channelIndex, channel: data.channelLabels[channelIndex], onset, offset });
             }
-            if (!events.length) throw new Error('no rows matched a channel in this recording');
-            this.state.hfo.imported = { name: file.name, events, skipped };
+            if (!events.length) throw new Error(excluded ? 'the file has no HFO markings (only artifact, uncertain, or other annotations)' : 'no rows matched a channel in this recording');
+            this.state.hfo.imported = { name: file.name, events, skipped, excluded };
             this.state.hfo.compare.comparison = 'imported';
             this.renderHFOAgreement();
-            this.showToast(`Imported ${events.length} markings from ${file.name}${skipped ? ` · ${skipped} skipped` : ''}`, 'success');
+            this.showToast(`Imported ${events.length} markings from ${file.name}${skipped ? ` · ${skipped} skipped` : ''}${excluded ? ` · ${excluded} non-HFO ${excluded === 1 ? 'mark' : 'marks'} left out` : ''}`, 'success');
         } catch (error) {
             this.showToast(`Markings could not be imported: ${error.message}`, 'error');
         }
@@ -2474,6 +2550,8 @@ Object.assign(App, {
                 if (moved) {
                     target.features = this.measureHFOSegment(target.channelIndex, target.onset, target.offset, target.band);
                     this.pushHFOUndo({ type: 'bounds', id: target.id, previous: drag.previous });
+                    // the time order of the table and J/K stepping relies on the array order
+                    this.sortHFOEvents();
                     this.syncHFOAnalysisResult();
                 }
                 this.refreshHFOView();
@@ -2635,7 +2713,7 @@ Object.assign(App, {
     normalizeHFOBand(saved, fallback) {
         if (!saved || this.validateHFOBand(saved)) return { ...fallback };
         return {
-            key: Object.hasOwn(EEGHFO.bands, saved.key) ? saved.key : 'custom',
+            key: Object.hasOwn(EEGHFO.bands, saved.key) || saved.key === 'ripple_fr' ? saved.key : 'custom',
             low: saved.low, high: saved.high
         };
     },
@@ -2663,7 +2741,7 @@ Object.assign(App, {
                 }
             }
             hfo.line.mode = ['auto', 'off', '50', '60'].includes(settings.lineMode) ? settings.lineMode : 'auto';
-            hfo.bandKey = Object.hasOwn(EEGHFO.bands, settings.bandKey) || settings.bandKey === 'custom' ? settings.bandKey : 'ripple';
+            hfo.bandKey = Object.hasOwn(EEGHFO.bands, settings.bandKey) || ['custom', 'ripple_fr'].includes(settings.bandKey) ? settings.bandKey : 'ripple';
             document.getElementById('hfo-detector').value = hfo.detector;
             this.applyHFOBandPreset({ silent: true });
             if (hfo.bandKey === 'custom' && settings.band && !this.validateHFOBand(settings.band)) {
